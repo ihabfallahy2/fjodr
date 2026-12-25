@@ -257,3 +257,47 @@ fn mount_returns() {
     c.wait("peach", 1);
     assert_eq!(c.query("peach")["items"][0]["drive"], "tree");
 }
+
+#[test]
+fn context_and_agent_reload() {
+    use std::os::unix::fs::symlink;
+    let mut t = Temp::new("context");
+    t.config("agent='claude'\n[models]\nclaude='one'\ncodex='two'");
+    let bin = t.home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    for agent in ["claude", "codex"] {
+        let path = bin.join(agent);
+        fs::File::create(&path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::File::create(t.home.join("tree/normal")).unwrap();
+    symlink("normal", t.home.join("tree/alias")).unwrap();
+    t.child = Some(
+        t.cmd()
+            .env_remove("FJODR_TEST_AGENT_PID")
+            .arg("service")
+            .spawn()
+            .unwrap(),
+    );
+    let mut c = t.connect();
+    c.wait("normal", 1);
+    let hello = json!({"op":"hello","v":1});
+    assert_eq!(c.ask(hello.clone())["agent"], "claude");
+    for (q, message) in [
+        ("alias", "unsafe context"),
+        ("normal", "agent runtime unavailable"),
+    ] {
+        let r = c.query(q);
+        let id = r["items"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            c.ask(json!({"op":"ai.send","text":"question","context":[id]}))["message"],
+            message
+        );
+    }
+    t.config("agent='codex'\nhistory=false\nwatch_budget=32");
+    let start = Instant::now();
+    while c.ask(hello.clone())["agent"] != "codex" {
+        assert!(start.elapsed() < Duration::from_secs(1));
+        sleep(Duration::from_millis(10))
+    }
+}
