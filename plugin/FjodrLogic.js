@@ -445,54 +445,34 @@ function isSafeExternalUrl(url) {
   return /^https?:\/\/[^\s<>"]+$/i.test(s)
 }
 
-function sanitizeMarkdownProse(chunk) {
+// Text.MarkdownText fetches remote images, which would let an answer send data out. Tags and
+// images need `<` + letter and `![` side by side, so an invisible space between them disarms both
+// everywhere, code included, without having to parse Markdown the way Qt does.
+function disarmMarkdown(s) {
+  return s.replace(/<(?=[a-zA-Z\/!?])/g, "<\u200B").replace(/!(?=\[)/g, "!\u200B")
+}
+
+function sanitizeMarkdownProse(chunk, linkColor) {
   var s = chunk
-  // 1. Neutralize Markdown images: ![alt](url) or ![alt][ref]
-  s = s.replace(/!\[([^\]]*)\]\(([^)]*)\)/g, function(_, alt, target) {
-    var url = String(target || "").replace(/^\s+|\s+$/g, "").split(/\s+/)[0]
-    var label = alt ? "[image: " + alt + "]" : "[image]"
-    if (isSafeExternalUrl(url)) return "[" + label + "](" + url + ")"
-    return label
+  s = s.replace(/<(https?:\/\/[^\s>]+)>/gi, function(_, url) { return "[" + url + "](" + url + ")" })
+  s = s.replace(/\[([^\[\]]+)\]\(([^()\s]+(?:\([^()\s]*\))?[^()\s]*)[^()]*\)/g, function(_, label, url) {
+    if (!isSafeExternalUrl(url)) return label
+    var shown = disarmMarkdown(label)
+    // Qt ignores linkColor for Markdown.
+    if (/^#[0-9a-f]{6}$/i.test(linkColor || "")) shown = "\u0001" + shown + "\u0002"
+    return "[" + shown + "](" + url + ")"
   })
-  s = s.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, function(_, alt) {
-    return alt ? "[image: " + alt + "]" : "[image]"
-  })
-
-  // 2. Convert safe autolinks <https://...> to [url](url) before escaping HTML
-  s = s.replace(/<(https?:\/\/[^\s>]+)>/gi, function(_, url) {
-    return isSafeExternalUrl(url) ? "[" + url + "](" + url + ")" : escapeHtml("<" + url + ">")
-  })
-
-  // 3. Neutralize unsafe link schemes like javascript:, data:, file:, vbscript:
-  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(full, label, target) {
-    var url = String(target || "").replace(/^\s+|\s+$/g, "").split(/\s+/)[0]
-    if (isSafeExternalUrl(url)) return full
-    return label
-  })
-
-  // 4. Escape raw HTML comments and tags so Text.MarkdownText never parses them
-  s = s.replace(/<!--[\s\S]*?-->/g, function(m) { return escapeHtml(m) })
-  s = s.replace(/<\/?[a-zA-Z!/?][^>]*>/g, function(m) { return escapeHtml(m) })
   return s
 }
 
-function sanitizeMarkdown(raw) {
-  var s = sanitizePlainText(raw, MAX_MARKDOWN_LEN)
+function sanitizeMarkdown(raw, linkColor) {
+  var s = sanitizePlainText(raw, MAX_MARKDOWN_LEN).replace(/[\u0001\u0002]/g, "")
   if (!s) return ""
-
-  // Split by fenced code blocks (```...```) and inline code (`...`) so code stays literal
-  var out = ""
   var parts = s.split(/(```[\s\S]*?```|`[^`\n]+`)/g)
-  for (var i = 0; i < parts.length; i++) {
-    var p = parts[i]
-    if (!p) continue
-    if (p.indexOf("```") === 0 || (p.charAt(0) === "`" && p.charAt(p.length - 1) === "`")) {
-      out += p
-    } else {
-      out += sanitizeMarkdownProse(p)
-    }
-  }
-  return out
+  for (var i = 0; i < parts.length; i += 2) parts[i] = sanitizeMarkdownProse(parts[i], linkColor)
+  return disarmMarkdown(parts.join(""))
+    .replace(/\u0001/g, "<font color=\"" + linkColor + "\">")
+    .replace(/\u0002/g, "</font>")
 }
 
 function glyphForItem(kind, title) {

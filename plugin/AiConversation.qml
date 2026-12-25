@@ -426,10 +426,8 @@ Item {
     id: assistantComp
     Text {
       textFormat: Text.MarkdownText
-      text: Logic.sanitizeMarkdown(itemText)
+      text: Logic.sanitizeMarkdown(itemText, String(root.accent))
       color: root.foreground
-      linkColor: root.accent
-      palette.link: root.accent
       font.family: root.fontFamily
       font.pixelSize: Style.font.body
       lineHeight: 1.35

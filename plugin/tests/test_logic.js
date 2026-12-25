@@ -81,28 +81,33 @@ assert.strictEqual(L.parseServerEvent(JSON.stringify({ ev: "unknown" })), null);
   assert(html.includes("&lt;<b><font color=\"#7aa2f7\">script</font></b>&gt;x&lt;/script&gt;"));
 }
 
-// 4. sanitizeMarkdown: neutralizes remote images and raw HTML, keeps safe links and code
+// 4. sanitizeMarkdown: no tag or image survives, wherever it hides; safe links and code stay
 {
-  const md = [
+  const out = L.sanitizeMarkdown([
     "Hello ![tracker](https://evil.invalid/px.png) world",
-    "<img src=\"https://evil.invalid/a.jpg\">",
     "<script>alert(1)</script>",
-    "[ok](https://example.com) and [bad](javascript:alert(1))",
+    "[ok](https://example.com) and [bad](javascript:alert)",
     "<https://example.org/docs>",
-    "`<img src=\"https://code-literal.invalid\">`",
-    "```html\n<img src=\"https://fenced.invalid\">\n```"
-  ].join("\n");
-
-  const out = L.sanitizeMarkdown(md);
-  assert(!out.includes("![tracker]"));
-  assert(!out.includes("<img src=\"https://evil.invalid"));
-  assert(out.includes("&lt;img src=&quot;https://evil.invalid/a.jpg&quot;&gt;"));
-  assert(out.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    "`a < b`"
+  ].join("\n"));
   assert(out.includes("[ok](https://example.com)"));
-  assert(!out.includes("javascript:alert"));
+  assert(!out.includes("javascript:"));
   assert(out.includes("[https://example.org/docs](https://example.org/docs)"));
-  assert(out.includes("`<img src=\"https://code-literal.invalid\">`"));
-  assert(out.includes("```html\n<img src=\"https://fenced.invalid\">\n```"));
+  assert(out.includes("`a < b`"));
+
+  for (const hostile of [
+    "![a](https://evil.invalid/x)", "![a][r]\n\n[r]: https://evil.invalid/x", "![r]\n\n[r]: https://evil.invalid/x",
+    "![a[b]](https://evil.invalid/x)", "\\`<img src=\"https://evil.invalid/x\">\\`", "\\`![a](https://evil.invalid/x)\\`",
+    "`<img\nsrc=https://evil.invalid/x>`", "<IMG SRC=https://evil.invalid/x", "```\n<img src=x>", "[<img src=x>](https://example.com)",
+    "\u0001<img src=x>\u0002", "<\u200bimg src=x>", "!\u200b[a](https://evil.invalid/x)"
+  ]) {
+    for (const color of [undefined, "#7aa2f7", "red\"><img src=x>"]) {
+      const safe = L.sanitizeMarkdown(hostile, color).replace(/<font color="#7aa2f7">|<\/font>/g, "");
+      assert(!/<[a-z\/!?]/i.test(safe) && !/!\[/.test(safe), JSON.stringify([hostile, color, safe]));
+    }
+  }
+  assert.strictEqual(L.sanitizeMarkdown("[ok](https://example.com)", "#7aa2f7"),
+    "[<font color=\"#7aa2f7\">ok</font>](https://example.com)");
 }
 
 // 5. glyphForItem & nextBackoffMs
