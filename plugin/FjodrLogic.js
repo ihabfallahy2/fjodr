@@ -203,7 +203,45 @@ function validateEntry(raw) {
       status: step.status
     }
   }
+  if (raw.type === "notice") {
+    var code = sanitizePlainText(raw.code, 64)
+    if (!code) return null
+    var values = []
+    if (Array.isArray(raw.values)) {
+      for (var n = 0; n < raw.values.length && values.length < 8; n++) {
+        values.push(sanitizePlainText(raw.values[n], 256))
+      }
+    }
+    return { type: "notice", code: code, values: values }
+  }
   return null
+}
+
+function validChoice(val) {
+  return val === "auto" || val === "light" || val === "standard" || val === "strong" || val === "fixed" ? val : null
+}
+
+function validTier(val) {
+  return val === "light" || val === "standard" || val === "strong" ? val : null
+}
+
+function nextChoice(choice) {
+  if (choice === "auto") return "light"
+  if (choice === "light") return "standard"
+  if (choice === "standard") return "strong"
+  return "auto"
+}
+
+function noticeText(strings, code, values) {
+  if (!strings) return String(code || "")
+  var key = "notice." + String(code || "")
+  var text = strings.t(key)
+  if (!text || text === key) text = String(code || "")
+  var vals = Array.isArray(values) ? values : []
+  for (var i = 0; i < vals.length; i++) {
+    text = text.arg(vals[i])
+  }
+  return text
 }
 
 function validateDrive(raw) {
@@ -301,7 +339,10 @@ function parseServerEvent(line) {
       ev: "ai.state",
       state: typeof obj.state === "string" && VALID_AI_STATES[obj.state] ? obj.state : "idle",
       agent: validAgent(obj.agent),
-      error: typeof obj.error === "string" ? sanitizePlainText(obj.error, MAX_SUBTITLE_LEN) : ""
+      error: typeof obj.error === "string" ? sanitizePlainText(obj.error, MAX_SUBTITLE_LEN) : "",
+      model: typeof obj.model === "string" ? sanitizePlainText(obj.model, 64) : "",
+      tier: validTier(obj.tier),
+      choice: validChoice(obj.choice)
     }
   }
 
@@ -325,7 +366,11 @@ function parseServerEvent(line) {
       agent: validAgent(obj.agent),
       state: typeof obj.state === "string" && VALID_AI_STATES[obj.state] ? obj.state : "idle",
       entries: entries,
-      pending: pending
+      pending: pending,
+      model: typeof obj.model === "string" ? sanitizePlainText(obj.model, 64) : "",
+      tier: validTier(obj.tier),
+      choice: validChoice(obj.choice),
+      project: typeof obj.project === "string" ? sanitizePlainText(obj.project, MAX_MARKDOWN_LEN) : ""
     }
   }
 
@@ -365,6 +410,19 @@ function parseServerEvent(line) {
       ev: "ai.done",
       stopped: obj.stopped === true
     }
+  }
+
+  if (ev === "ai.notice") {
+    var notice = validateEntry({ type: "notice", code: obj.code, values: obj.values })
+    if (!notice) return null
+    notice.ev = "ai.notice"
+    return notice
+  }
+
+  if (ev === "ai.project") {
+    var projectText = sanitizePlainText(obj.text, MAX_MARKDOWN_LEN)
+    if (!projectText) return null
+    return { ev: "ai.project", text: projectText }
   }
 
   return null
@@ -537,6 +595,8 @@ function conversationIsOld(entries, unfinished, lastActivityMs, nowMs) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     conversationIsOld: conversationIsOld,
+    nextChoice: nextChoice,
+    noticeText: noticeText,
     PROTO_VERSION: PROTO_VERSION,
     MAX_DETAIL_LEN: MAX_DETAIL_LEN,
     MAX_REASON_LEN: MAX_REASON_LEN,

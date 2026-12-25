@@ -184,4 +184,50 @@ assert.strictEqual(
   assert.strictEqual(L.conversationIsOld(0, false, 0, 11 * min), false);
 }
 
+// 9. routing snapshot, notices, project question, old snapshots stay valid
+{
+  const oldSnap = L.parseServerEvent(JSON.stringify({
+    ev: "ai.snapshot",
+    agent: "claude",
+    state: "ready",
+    entries: [],
+    pending: []
+  }));
+  assert.strictEqual(oldSnap.model, "");
+  assert.strictEqual(oldSnap.project, "");
+
+  const snap = L.parseServerEvent(JSON.stringify({
+    ev: "ai.snapshot",
+    agent: "claude",
+    state: "ready",
+    entries: [{ type: "notice", code: "quota.switch", values: ["Claude", "Codex"] }],
+    pending: [],
+    model: "Haiku",
+    tier: "light",
+    choice: "auto",
+    project: "Create a new project"
+  }));
+  assert.strictEqual(snap.model, "Haiku");
+  assert.strictEqual(snap.choice, "auto");
+  assert.strictEqual(snap.project, "Create a new project");
+  assert.strictEqual(snap.entries[0].type, "notice");
+  assert.deepStrictEqual(snap.entries[0].values, ["Claude", "Codex"]);
+
+  const notice = L.parseServerEvent(JSON.stringify({
+    ev: "ai.notice",
+    code: "model.default",
+    values: ["no-such-model"]
+  }));
+  assert.strictEqual(notice.code, "model.default");
+
+  const project = L.parseServerEvent(JSON.stringify({
+    ev: "ai.project",
+    text: "build a website"
+  }));
+  assert.strictEqual(project.text, "build a website");
+
+  assert.strictEqual(L.nextChoice("auto"), "light");
+  assert.strictEqual(L.nextChoice("strong"), "auto");
+}
+
 console.log("All FjodrLogic tests passed.");

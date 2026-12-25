@@ -24,6 +24,7 @@ enables them, and starts the service. Codex also needs `bubblewrap`. Re-running 
 - **Enter**: open the selected result or send an AI message
 - **Tab**: switch to AI mode
 - **Ctrl+L**: start a new conversation
+- **Ctrl+M**: cycle Auto, Light, Standard, Strong
 - **Esc**: clear the search or close fjodr
 
 A question asked from the search continues the last conversation for 10 minutes. After that it
@@ -35,6 +36,28 @@ Run `fjodr shortcut` to set or change the shortcut. The default is `ALT + SPACE`
 
 User settings live in `~/.config/fjodr/config.toml`. Index data is kept in
 `~/.cache/fjodr/`, and history is kept in `~/.local/state/fjodr/history`.
+
+In AI mode the bar picks a light, standard or strong model for each message.
+A short factual question uses the light model. Files, commands, code or a long
+message use the standard model. A request to create software is treated as a
+project: you can answer it here with the strong model, or open it in T3 Code
+when `project_folder` is set and `t3` is installed.
+
+```toml
+[models.claude]
+light = "haiku"
+standard = "sonnet"
+strong = "opus"
+
+[models.codex]
+light = "gpt-6-luna"
+standard = "gpt-6.1-terra"
+strong = "gpt-6.3-astra"
+
+# project_folder = "/home/you/Projects"
+```
+
+The older form `[models] claude = "opus"` still works and always uses that model.
 
 Useful commands:
 

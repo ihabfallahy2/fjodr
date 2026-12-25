@@ -5,6 +5,7 @@
   "a11y.aiTranscript": "Conversación con la IA",
   "a11y.confirmDetail": "Detalles de la acción solicitada",
   "a11y.agentSwitch": "Cambiar de agente de IA",
+  "a11y.modelSwitch": "Cambiar la elección de modelo",
 
   "search.placeholder": "Buscar archivos, apps o preguntar a la IA…",
   "search.noResults": "Sin resultados para «%1»",
@@ -64,6 +65,26 @@
   "hint.escClose": "Esc Cerrar",
   "hint.escClear": "Esc Limpiar",
 
-  "hints.ai": "↵ Enviar · Ctrl+. Detener · Ctrl+L Nueva · Esc Buscar",
-  "hints.confirm": "←/→ Elegir · ↵ Confirmar · Esc Denegar"
+  "hints.ai": "↵ Enviar · Ctrl+M Modelo · Ctrl+. Detener · Ctrl+L Nueva · Esc Buscar",
+  "hints.confirm": "←/→ Elegir · ↵ Confirmar · Esc Denegar",
+  "hints.project": "←/→ Elegir · ↵ Responder · Esc Volver",
+
+  "choice.auto": "Auto",
+  "choice.light": "Ligero",
+  "choice.standard": "Estándar",
+  "choice.strong": "Fuerte",
+  "choice.fixed": "Fijo",
+
+  "project.title": "Esto parece un proyecto",
+  "project.here": "Responder aquí",
+  "project.t3": "Abrir en T3 Code",
+
+  "notice.model.default": "El modelo %1 no está disponible. Este turno usa el predeterminado del agente.",
+  "notice.quota.switch": "%1 se ha quedado sin cuota. Sigue con %2.",
+  "notice.quota.attached": "%1 se ha quedado sin cuota. Había archivos adjuntos, así que la conversación se queda aquí.",
+  "notice.quota.limit": "%1 se ha quedado sin cuota.",
+  "notice.quota.both": "Los dos agentes se han quedado sin cuota.",
+  "notice.quota.both.reset": "Los dos agentes se han quedado sin cuota. Reinicio: %1.",
+  "notice.project.opened": "Abierto en T3 Code (%1).",
+  "notice.project.failed": "No se pudo abrir T3 Code: %1"
 }

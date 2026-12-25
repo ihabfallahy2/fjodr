@@ -33,6 +33,12 @@ Alt+Space -> bar (QML, plugin of the Omarchy shell)
 - **Search results stay in the bar.** The agent receives only the files the user attaches. The socket refuses the agent and
   everything it starts, so it can neither search nor approve its own requests.
 - **Everything shown from outside is plain text**, except the assistant's Markdown, which never loads remote resources.
+- **The service picks the model.** A local function classifies each message as light, standard or a project. Auto mode never
+  lowers the tier inside one conversation. The light model may answer with a fixed marker; the service then retries once at the
+  standard tier and never shows the marker. A usage limit can move the same message to the other agent, unless a step already
+  started or files were attached. A project question is not sent until the user chooses **Answer here** or **Open in T3 Code**.
+  Only the bar may start that, with the same peer check as `ai.send`. `t3 thread start` receives the message on stdin, never as
+  an argument and never through a shell.
 
 ## Paths
 

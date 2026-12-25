@@ -24,7 +24,13 @@ Spotlight-like search and AI overlay plugin for the Omarchy shell.
 - **Ctrl+Tab**: Switch between available AI agents (`claude` / `codex`).
 - **Ctrl+.**: Stop the current AI turn.
 - **Ctrl+L**: Start a new conversation.
+- **Ctrl+M** or a click on the model choice: Cycle Auto → Light → Standard → Strong → Auto. A model fixed in the configuration cannot be cycled.
 - **Esc**: Return to Search mode without stopping the AI turn.
+
+### Project Panel
+- **Left / Right** or **Tab**: Switch focus between **Answer here** and **Open in T3 Code**.
+- **Enter**: Activate the focused button after the 500 ms safety guard. The focused button shows a bar underneath.
+- **Esc**: Return to the message, which is kept.
 
 ### Confirmation Panel
 - **Left / Right** or **Tab**: Switch focus between **No** and **Yes**.
