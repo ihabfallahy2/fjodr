@@ -1,5 +1,13 @@
+mod agent;
+mod catalog;
+mod cli;
+mod config;
 mod desktop;
+mod drives;
+mod monitor;
 mod policy;
+mod server;
+mod watch;
 
 use std::{env, path::Path, process::ExitCode};
 
@@ -16,25 +24,60 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = env::args_os();
     let _ = args.next();
-    let command = args.next();
-    if command.is_none() {
-        println!("Usage: fjodr scan ROOT SEGMENT");
-        return Ok(());
-    }
-    match command.as_deref().and_then(|s| s.to_str()) {
+    let command = args.next().unwrap_or_else(|| "--help".into());
+    let home = || {
+        env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or("set HOME to an absolute path")
+    };
+    let strings = |args: std::env::ArgsOs| {
+        args.map(|s| s.into_string().map_err(|_| "invalid UTF-8 argument"))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    match command.to_str() {
         Some("--version" | "-V") => println!("fjodr {}", env!("CARGO_PKG_VERSION")),
-        Some("--help" | "-h") => println!(
-            "fjodr {}\n\nUsage: fjodr scan ROOT SEGMENT\n\nscan is an internal command for building one index segment.",
-            env!("CARGO_PKG_VERSION")
-        ),
+        Some("--help" | "-h") => {
+            println!(
+                "fjodr {}\nUsage: fjodr COMMAND\n  service\n  find [words...] [--limit 1..100] [--json]\n  status\n  rescan [root]\n  shortcut [args...]\n  doctor\n  scan ROOT SEGMENT  (internal)",
+                env!("CARGO_PKG_VERSION")
+            )
+        }
+        Some("service") if args.len() == 0 => server::run(home()?).map_err(|e| e.to_string())?,
+        Some("find") => cli::find(strings(args)?)?,
+        Some("status") if args.len() == 0 => cli::status(None)?,
+        Some("rescan") if args.len() <= 1 => cli::status(Some(strings(args)?.pop()))?,
+        Some("doctor") if args.len() == 0 => cli::doctor(&home()?)?,
+        Some("shortcut") => std::process::exit(desktop::shortcut::command(&strings(args)?)),
         Some("scan") => {
             let root = args.next().ok_or("scan requires a root and segment")?;
             let segment = args.next().ok_or("scan requires a root and segment")?;
             if args.next().is_some() {
                 return Err("unexpected scan argument".into());
             }
-            let home = env::var_os("HOME").ok_or("HOME is not set")?;
-            let options = policy::scan_options(Path::new(&home), Path::new(&root));
+            let home = home()?;
+            if !Path::new(&root).is_absolute()
+                || Path::new(&root)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err("scan requires an absolute root with no parent components".into());
+            }
+            let options = policy::scan_options(
+                Path::new(&home),
+                Path::new(&root),
+                &config::Config::load(Path::new(&home)).map_err(|e| e.to_string())?,
+            );
+            unsafe {
+                if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0
+                    || libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) != 0
+                {
+                    return Err(format!(
+                        "scan priority: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
             let stats = fjodr_index::scan(Path::new(&root), Path::new(&segment), &options)
                 .map_err(|e| format!("scan failed: {e}"))?;
             println!("{} entries, {} skipped", stats.entries, stats.skipped);
