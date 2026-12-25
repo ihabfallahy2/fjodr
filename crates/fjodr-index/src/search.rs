@@ -329,6 +329,76 @@ fn similar(name: &str, w: &str) -> bool {
         || prefix(skip_a.clone(), b.clone())
         || (a.next() == skip_b.next() && b.next() == skip_a.next() && prefix(skip_a, skip_b))
 }
+fn entry_path(index: &Index, mut id: u32) -> PathBuf {
+    let mut names = Vec::new();
+    let s = &index.segment;
+    while id != ROOT {
+        names.push(OsStr::from_bytes(s.raw(id)));
+        id = s.parent(id);
+    }
+    let mut path = index.root.clone();
+    path.extend(names.into_iter().rev());
+    path
+}
+pub fn lookup(index: &Index, path: &Path) -> Option<Hit> {
+    if !path.starts_with(&index.root) {
+        return None;
+    }
+    if let Some(&(is_dir, size, modified)) = index.updated.get(path) {
+        return Some(Hit {
+            path: path.into(),
+            is_dir,
+            size,
+            modified,
+            score: 0,
+            matches: vec![],
+        });
+    }
+    if path
+        .ancestors()
+        .any(|ancestor| index.removed.contains(ancestor))
+    {
+        return None;
+    }
+    let name = fold(&path.file_name()?.to_string_lossy());
+    let s = &index.segment;
+    let mut lo = 0;
+    let mut hi = s.n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if s.name(s.sorted(mid)) < name.as_str() {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    while lo < s.n {
+        let id = s.sorted(lo);
+        if s.name(id) != name {
+            break;
+        }
+        let found = entry_path(index, id);
+        if found == path {
+            if index.updated.contains_key(&found)
+                || found
+                    .ancestors()
+                    .any(|ancestor| index.removed.contains(ancestor))
+            {
+                return None;
+            }
+            return Some(Hit {
+                path: found,
+                is_dir: s.is_dir(id),
+                size: s.size(id),
+                modified: s.modified(id),
+                score: s.rank(id),
+                matches: vec![],
+            });
+        }
+        lo += 1;
+    }
+    None
+}
 pub fn run(index: &Index, query: &str, limit: usize) -> Vec<Hit> {
     let folded = fold(query);
     let words: Vec<_> = folded.split_whitespace().collect();
