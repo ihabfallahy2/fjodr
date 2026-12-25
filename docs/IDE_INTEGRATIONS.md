@@ -34,8 +34,17 @@ The service owns the targets. The bar sends a query ID and row number to open
 a session and can reference only the last snapshot on its current connection.
 The existing trusted-bar check applies to all IDE requests. Approval requests
 stay in the IDE. New integrations share the existing layout with a title and
-one line of status per session.
+one line for the optional project name and the session status.
 
 Test a closed IDE, a session waiting for input, a successful handoff, a failed
 navigation after creation and an ordinary question in the bar. Stub the IDE
 for automated tests so they never start real agent tasks.
+
+## T3 Code session list
+
+The T3 adapter discovers the local server from T3 Code's runtime metadata,
+checks its V2 environment descriptor and reads the [shell snapshot](https://github.com/pingdotgg/t3code/issues/10929).
+It uses the CLI to issue a short-lived `orchestration:read` session, sends the
+bearer over loopback and revokes it after the request. The service keeps only
+the top five summaries and desktop targets for that query. The send path still
+uses the configured project and the CLI's thread creation command.

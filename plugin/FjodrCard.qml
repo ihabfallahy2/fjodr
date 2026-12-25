@@ -220,8 +220,9 @@ BorderSurface {
       } else {
         for (var j = 0; j < root.ideSessions.length; j++) {
           var session = root.ideSessions[j]
-          rows.push(root.ideRow("ide.open", String(session.item), session.title,
-                               strings.t("ide.session." + session.state)))
+          var status = strings.t("ide.session." + session.state)
+          var subtitle = session.project ? session.project + " · " + status : status
+          rows.push(root.ideRow("ide.open", String(session.item), session.title, subtitle))
         }
       }
     } else {

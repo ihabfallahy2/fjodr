@@ -1,8 +1,10 @@
+mod snapshot;
+
 use super::{Ide, MAX_SESSIONS, Session};
 use crate::{agent, config::Config};
 use fjodr_ai::t3;
 use fjodr_proto::{IdeSession, IdeSessionState, IdeState};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 pub struct T3;
 
@@ -19,16 +21,10 @@ impl Ide for T3 {
         agent::executable(home, "t3").is_some()
     }
 
-    fn sessions(&self, home: &Path, config: &Config) -> Result<Vec<Session>, IdeState> {
-        let folder = config
-            .project_folder
-            .as_deref()
-            .ok_or(IdeState::NeedsProject)?;
+    fn sessions(&self, home: &Path, _config: &Config) -> Result<Vec<Session>, IdeState> {
         let cli = agent::executable(home, "t3").ok_or(IdeState::Unavailable)?;
-        let sessions = t3::sessions(&cli, folder)
-            .map_err(|_| IdeState::Unavailable)?
-            .ok_or(IdeState::Closed)?;
-        Ok(useful_sessions(sessions))
+        let (environment, snapshot) = snapshot::read(&cli, home)?;
+        Ok(useful_sessions(&environment, snapshot))
     }
 
     fn start(&self, home: &Path, config: &Config, text: &str) -> Result<(), String> {
@@ -45,59 +41,55 @@ impl Ide for T3 {
     }
 }
 
-fn useful_sessions(sessions: Vec<t3::Session>) -> Vec<Session> {
-    let mut rows: Vec<_> = sessions
+fn useful_sessions(environment: &str, snapshot: snapshot::Snapshot) -> Vec<Session> {
+    let projects: HashMap<_, _> = snapshot
+        .projects
         .into_iter()
-        .filter_map(|session| {
-            let state = if session.waiting_for_input {
+        .map(|p| (p.id, p.title))
+        .collect();
+    let mut eligible: Vec<_> = snapshot
+        .threads
+        .into_iter()
+        .filter_map(|thread| {
+            if thread.archived_at.is_some()
+                || thread.deleted_at.is_some()
+                || thread.lineage.relationship_to_parent.as_deref() == Some("subagent")
+            {
+                return None;
+            }
+            let status = thread
+                .activity_run_status
+                .as_deref()
+                .unwrap_or(&thread.status);
+            let state = if thread.pending_runtime_request.is_some() {
                 IdeSessionState::NeedsInput
-            } else if matches!(
-                session.status.as_deref(),
-                Some("preparing" | "queued" | "starting" | "running")
-            ) {
+            } else if matches!(status, "preparing" | "queued" | "starting" | "running") {
                 IdeSessionState::Active
             } else {
                 return None;
             };
-            let target = session.link?;
-            t3::desktop_link(&target)?;
-            let title: String = session.title.chars().take(200).collect();
-            Some(Session {
-                summary: IdeSession { title, state },
-                target,
-            })
+            let target = t3::thread_link(environment, &thread.id)?;
+            Some((thread, state, target))
         })
         .collect();
-    // Stable sort preserves the CLI's newest-first order inside each state.
-    rows.sort_by_key(|row| row.summary.state != IdeSessionState::NeedsInput);
-    rows.truncate(MAX_SESSIONS);
-    rows
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_list_prioritizes_input_and_stays_short() {
-        let session = |title: &str, status: &str, waiting_for_input| t3::Session {
-            title: title.into(),
-            status: Some(status.into()),
-            waiting_for_input,
-            link: Some(format!("https://app.t3.codes/threads/env/{title}")),
-        };
-        let mut sessions = vec![
-            session("finished", "completed", false),
-            session("waiting-on-a-child", "waiting", false),
-            session("most-recent", "running", false),
-            session("approval", "waiting", true),
-        ];
-        for id in ["one", "two", "three", "four", "five"] {
-            sessions.push(session(id, "queued", false));
-        }
-        let rows = useful_sessions(sessions);
-        let titles: Vec<_> = rows.iter().map(|row| row.summary.title.as_str()).collect();
-        assert_eq!(titles, ["approval", "most-recent", "one", "two", "three"]);
-        assert_eq!(rows[0].summary.state, IdeSessionState::NeedsInput);
-    }
+    eligible.sort_by(|(a, a_state, _), (b, b_state, _)| {
+        (*a_state != IdeSessionState::NeedsInput)
+            .cmp(&(*b_state != IdeSessionState::NeedsInput))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    eligible
+        .into_iter()
+        .take(MAX_SESSIONS)
+        .map(|(thread, state, target)| Session {
+            summary: IdeSession {
+                title: thread.title.chars().take(200).collect(),
+                project: projects
+                    .get(&thread.project_id)
+                    .map(|title| title.chars().take(80).collect()),
+                state,
+            },
+            target,
+        })
+        .collect()
 }

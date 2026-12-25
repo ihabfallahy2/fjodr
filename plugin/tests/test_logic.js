@@ -256,12 +256,12 @@ assert.strictEqual(
 
   const sessions = L.parseServerEvent(JSON.stringify({ ev: "ide.results", id: 8, state: "ready", sessions: [
     { title: "Unknown", state: "unknown" },
-    { title: "Awaiting", state: "needs_input", target: "ignored" },
+    { title: "Awaiting", project: "Other project", state: "needs_input", target: "ignored" },
     { title: "Working", state: "active" }
   ] }));
   assert.deepStrictEqual(sessions.sessions, [
-    { item: 1, title: "Awaiting", state: "needs_input" },
-    { item: 2, title: "Working", state: "active" }
+    { item: 1, title: "Awaiting", project: "Other project", state: "needs_input" },
+    { item: 2, title: "Working", project: "", state: "active" }
   ]);
 }
 
