@@ -4,16 +4,11 @@ import sys
 from pathlib import Path
 
 stdin = sys.stdin.read() if sys.argv[-1:] == ["-"] else ""
-folder = None
-if len(sys.argv) >= 4 and sys.argv[1] == "thread":
-    folder = Path(sys.argv[3])
-elif len(sys.argv) >= 3 and sys.argv[1] == "app":
-    folder = Path(sys.argv[2])
-if folder is not None:
-    log = folder / "t3.log"
-    with log.open("a") as fh:
-        fh.write("ARGS " + "\0".join(sys.argv[1:]) + "\n")
-        fh.write("STDIN " + stdin.replace("\n", "\\n") + "\n")
-if len(sys.argv) > 1 and sys.argv[1] == "thread":
-    sys.stdout.write("thread-fake-1\n")
-sys.exit(0)
+if sys.argv[1:4] != ["thread", "start", "--json"] or len(sys.argv) != 6:
+    sys.exit("Unexpected T3 arguments")
+folder = Path(sys.argv[4])
+with (folder / "t3.log").open("a") as fh:
+    fh.write("ARGS " + "\0".join(sys.argv[1:]) + "\n")
+    fh.write("STDIN " + stdin.replace("\n", "\\n") + "\n")
+# Deliberately omit the desktop link so this fake cannot open a real app.
+sys.stdout.write('{"threadId":"thread-fake-1","link":null}\n')

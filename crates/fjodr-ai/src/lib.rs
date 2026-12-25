@@ -8,6 +8,7 @@ pub mod models;
 mod policy;
 mod process;
 pub mod secrets;
+pub mod t3;
 mod visible;
 
 use conversation::Handle;

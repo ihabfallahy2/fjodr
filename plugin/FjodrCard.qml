@@ -51,6 +51,11 @@ BorderSurface {
   property bool userMovedSelection: false
   property string actionError: ""
   property var pendingActivation: null
+  property var integrations: []
+  property var ideSessions: []
+  property string ideState: ""
+  property bool ideActionPending: false
+  readonly property var ideQuery: Logic.ideCommand(searchInput.text, root.integrations)
 
   // AI & Confirmation state
   property var agents: []
@@ -138,7 +143,16 @@ BorderSurface {
   function sendQuery(text) {
     if (!root.opened || !root.serviceConnected) return
     root.queryId += 1
-    sendJson({ op: "query", id: root.queryId, q: String(text || ""), limit: 12 })
+    var ide = Logic.ideCommand(text, root.integrations)
+    root.ideSessions = []
+    root.ideState = ""
+    ideQueryTimer.stop()
+    if (ide) {
+      if (!ide.task) ideQueryTimer.restart()
+    } else {
+      sendJson({ op: "query", id: root.queryId, q: String(text || ""), limit: 12 })
+    }
+    root.rebuildRowsModel()
   }
 
   function cancelPendingActivation() {
@@ -169,6 +183,10 @@ BorderSurface {
   }
 
   function buildSearchFooterHints() {
+    if (root.ideQuery) {
+      var hint = root.ideQuery.task ? "ide.enterStart" : (resultsModel.count > 0 ? "hint.enterOpen" : "")
+      return (hint ? strings.t(hint) + " · " : "") + strings.t("hint.escClear")
+    }
     if (resultsModel.count === 0 || root.selectedIndex < 0 || root.selectedIndex >= resultsModel.count) {
       return strings.t("hint.tabAskAi") + " · " + strings.t("hint.escClose")
     }
@@ -196,34 +214,46 @@ BorderSurface {
   function rebuildRowsModel() {
     var rows = []
     var q = String(searchInput.text || "").replace(/^\s+|\s+$/g, "")
-    for (var i = 0; i < root.currentItems.length; i++) {
-      var it = root.currentItems[i]
-      rows.push({
-        rowType: "item",
-        itemId: it.id,
-        kind: it.kind,
-        title: it.title,
-        subtitle: it.subtitle,
-        icon: it.icon,
-        matchesJson: JSON.stringify(it.matches || []),
-        actionsJson: JSON.stringify(it.actions || []),
-        modified: it.modified !== null && it.modified !== undefined ? it.modified : -1,
-        drive: it.drive || ""
-      })
-    }
-    if (q.length > 0) {
-      rows.push({
-        rowType: "ask",
-        itemId: "",
-        kind: "ask",
-        title: strings.t("search.askRow").arg(agentDisplayName(root.currentAgent)).arg(q),
-        subtitle: "",
-        icon: "",
-        matchesJson: "[]",
-        actionsJson: "[]",
-        modified: -1,
-        drive: ""
-      })
+    if (root.ideQuery) {
+      if (root.ideQuery.task) {
+        rows.push(root.ideRow("ide.start", "", strings.t("ide.start").arg(root.ideQuery.name), ""))
+      } else {
+        for (var j = 0; j < root.ideSessions.length; j++) {
+          var session = root.ideSessions[j]
+          rows.push(root.ideRow("ide.open", String(session.item), session.title,
+                               strings.t("ide.session." + session.state)))
+        }
+      }
+    } else {
+      for (var i = 0; i < root.currentItems.length; i++) {
+        var it = root.currentItems[i]
+        rows.push({
+          rowType: "item",
+          itemId: it.id,
+          kind: it.kind,
+          title: it.title,
+          subtitle: it.subtitle,
+          icon: it.icon,
+          matchesJson: JSON.stringify(it.matches || []),
+          actionsJson: JSON.stringify(it.actions || []),
+          modified: it.modified !== null && it.modified !== undefined ? it.modified : -1,
+          drive: it.drive || ""
+        })
+      }
+      if (q.length > 0) {
+        rows.push({
+          rowType: "ask",
+          itemId: "",
+          kind: "ask",
+          title: strings.t("search.askRow").arg(agentDisplayName(root.currentAgent)).arg(q),
+          subtitle: "",
+          icon: "",
+          matchesJson: "[]",
+          actionsJson: "[]",
+          modified: -1,
+          drive: ""
+        })
+      }
     }
 
     var common = Math.min(resultsModel.count, rows.length)
@@ -247,6 +277,13 @@ BorderSurface {
     }
   }
 
+  function ideRow(type, id, title, subtitle) {
+    return {
+      rowType: type, itemId: id, title: title, subtitle: subtitle, kind: "",
+      icon: "", matchesJson: "[]", actionsJson: "[]", modified: -1, drive: ""
+    }
+  }
+
   function moveSelection(delta) {
     var count = resultsModel.count
     if (count === 0) return
@@ -260,6 +297,10 @@ BorderSurface {
   }
 
   function requestActivateSelected(actionOverride) {
+    if (root.ideQuery) {
+      if (!actionOverride) root.activateRow(root.selectedIndex, null)
+      return
+    }
     if (root.lastReceivedQueryId < root.queryId) {
       root.pendingActivation = { actionOverride: actionOverride }
       pendingActivationTimer.restart()
@@ -269,9 +310,28 @@ BorderSurface {
   }
 
   function activateRow(index, actionOverride) {
-    if (index < 0 || index >= resultsModel.count) return
+    if (root.ideActionPending || index < 0 || index >= resultsModel.count) return
     var row = resultsModel.get(index)
     if (!row) return
+
+    if (root.ideQuery) {
+      if (actionOverride) return
+      var request = { id: ++root.actId }
+      if (row.rowType === "ide.start" && root.ideQuery.task) {
+        request.op = "ide.start"
+        request.command = root.ideQuery.command
+        request.text = root.ideQuery.task
+      } else if (row.rowType === "ide.open" && root.lastReceivedQueryId === root.queryId) {
+        request.op = "ide.open"
+        request.query = root.queryId
+        request.item = Number(row.itemId)
+      } else {
+        return
+      }
+      root.actionError = ""
+      root.ideActionPending = root.sendJson(request)
+      return
+    }
 
     if (row.rowType === "ask") {
       var q = String(searchInput.text || "").replace(/^\s+|\s+$/g, "")
@@ -480,6 +540,8 @@ BorderSurface {
 
     if (ev.ev === "hello") {
       root.agents = ev.agents
+      root.integrations = ev.integrations || []
+      root.ideActionPending = false
       // A new connection can be a new service, which knows nothing of an earlier conversation.
       // If there is one, its snapshot comes right after this message.
       root.pendingAiDelta = ""
@@ -495,8 +557,14 @@ BorderSurface {
       if (root.opened && root.mode === "search") {
         root.sendQuery(searchInput.text)
       }
+    } else if (ev.ev === "ide.results") {
+      if (ev.id !== root.queryId || !root.ideQuery || root.ideQuery.task) return
+      root.lastReceivedQueryId = ev.id
+      root.ideSessions = ev.sessions
+      root.ideState = ev.state
+      root.rebuildRowsModel()
     } else if (ev.ev === "results") {
-      if (ev.id < root.lastReceivedQueryId) return
+      if (root.ideQuery || ev.id < root.lastReceivedQueryId) return
       root.lastReceivedQueryId = ev.id
       root.hasReceivedResults = true
       root.indexing = ev.indexing
@@ -510,6 +578,8 @@ BorderSurface {
         root.activateRow(root.selectedIndex, act.actionOverride)
       }
     } else if (ev.ev === "acted") {
+      if (ev.id !== root.actId) return
+      root.ideActionPending = false
       if (ev.ok) {
         root.actionError = ""
         root.dismissRequested()
@@ -577,6 +647,15 @@ BorderSurface {
       if (root.opened && root.mode === "ai") {
         Qt.callLater(function() { projectPanel.restartGuard() })
       }
+    }
+  }
+
+  Timer {
+    id: ideQueryTimer
+    interval: 180
+    onTriggered: {
+      if (root.opened && root.mode === "search" && root.ideQuery && !root.ideQuery.task)
+        root.sendJson({ op: "ide.query", id: root.queryId, command: root.ideQuery.command })
     }
   }
 
@@ -800,8 +879,8 @@ BorderSurface {
               root.actionError = ""
               root.userMovedSelection = false
               root.selectedIndex = 0
-              root.rebuildRowsModel()
-              root.sendQuery(text)
+              if (root.serviceConnected) root.sendQuery(text)
+              else root.rebuildRowsModel()
             }
 
             Keys.priority: Keys.BeforeItem
@@ -828,7 +907,7 @@ BorderSurface {
                 root.moveSelection(-5)
                 event.accepted = true
               } else if (event.key === Qt.Key_Tab) {
-                root.handleTabToAi()
+                if (!root.ideQuery) root.handleTabToAi()
                 event.accepted = true
               } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 if (event.isAutoRepeat) {
@@ -854,7 +933,7 @@ BorderSurface {
 
         Text {
           id: indexingPill
-          visible: root.indexing && root.serviceConnected
+          visible: !root.ideQuery && root.indexing && root.serviceConnected
           textFormat: Text.PlainText
           text: strings.t("search.indexing")
           color: root.accent
@@ -924,7 +1003,7 @@ BorderSurface {
           readonly property string resolvedIconUrl: rowType === "item" && kind === "app" ? root.resolveAppIcon(icon) : ""
 
           width: resultsList.width
-          height: rowType === "ask" ? Style.space(40) : Style.space(48)
+          height: rowType === "ask" || rowType === "ide.start" ? Style.space(40) : Style.space(48)
           radius: Math.min(Style.cornerRadius, Style.space(6))
           color: isSelected ? root.selectedBackground : "transparent"
 
@@ -941,7 +1020,7 @@ BorderSurface {
               anchors.verticalCenter: parent.verticalCenter
 
               Feather {
-                visible: rowDelegate.rowType === "ask"
+                visible: rowDelegate.rowType !== "item"
                 anchors.centerIn: parent
                 width: Style.space(16)
                 height: Style.space(16)
@@ -1065,11 +1144,13 @@ BorderSurface {
 
       // Empty / No results message when connected and no rows
       Text {
-        visible: root.serviceConnected && resultsModel.count === 0 && root.hasReceivedResults
+        visible: root.serviceConnected && !root.actionError && (root.ideActionPending ||
+          (resultsModel.count === 0 && (root.ideQuery !== null || root.hasReceivedResults)))
         width: parent.width
         textFormat: Text.PlainText
-        text: searchInput.text.trim().length > 0
-          ? strings.t("search.noResults").arg(searchInput.text.trim())
+        text: root.ideActionPending ? strings.t("ide.opening")
+          : root.ideQuery ? strings.t("ide.state." + (root.ideState || "loading")).arg(root.ideQuery.name)
+          : searchInput.text.trim().length > 0 ? strings.t("search.noResults").arg(searchInput.text.trim())
           : strings.t("search.empty")
         color: root.secondaryText
         font.family: root.fontFamily

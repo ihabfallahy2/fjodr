@@ -87,7 +87,7 @@ impl Peer {
     pub fn new(pid: u32) -> Self {
         Self(pid, process(pid).map(|p| p.1))
     }
-    fn bar(&self) -> bool {
+    pub(crate) fn bar(&self) -> bool {
         #[cfg(debug_assertions)]
         if env::var("FJODR_TEST_BAR_PID")
             .ok()

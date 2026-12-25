@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "fjodr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fjodr-ai",
  "fjodr-index",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "fjodr-ai"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fjodr-proto",
  "libc",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "fjodr-index"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "memmap2",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "fjodr-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",

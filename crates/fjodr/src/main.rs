@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod desktop;
 mod drives;
+mod integrations;
 mod monitor;
 mod policy;
 mod server;

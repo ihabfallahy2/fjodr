@@ -404,7 +404,10 @@ fn t3_receives_the_message_on_stdin() {
     let ask = h.project();
     assert_eq!(ask.text, message);
     h.conv.project(&ask.request, ProjectAnswer::T3);
-    h.wait(|e| matches!(e, Event::AiNotice { code, .. } if code == "project.opened"));
+    h.wait(|e| {
+        matches!(e, Event::AiNotice { code, values } if code == "project.failed"
+        && values.iter().any(|value| value.contains("Thread thread-fake-1 was created")))
+    });
     let recorded = fs::read_to_string(folder.join("t3.log")).unwrap();
     assert!(recorded.contains("thread"), "{recorded}");
     assert!(recorded.contains("with \"quotes\""), "{recorded}");

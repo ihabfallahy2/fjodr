@@ -3,9 +3,9 @@ use crate::{
     catalog::{Catalog, Results},
     config::{self, Config},
     desktop::apps::Apps,
-    monitor,
+    integrations, monitor,
 };
-use fjodr_proto::{Event, MAX_LINE, Request, VERSION};
+use fjodr_proto::{Event, IdeState, MAX_LINE, Request, VERSION};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -97,6 +97,13 @@ fn send(tx: &Sender, e: Event) -> io::Result<()> {
     tx.try_send(bytes)
         .map_err(|_| io::Error::other("client too slow"))
 }
+fn acted(id: u64, result: Result<(), String>) -> Event {
+    Event::Acted {
+        id,
+        ok: result.is_ok(),
+        error: result.err(),
+    }
+}
 #[derive(serde::Deserialize)]
 #[serde(tag = "op")]
 enum Admin {
@@ -151,6 +158,7 @@ impl Service {
         let mut pending = None;
         let mut last = Results::new();
         let mut subscribed = false;
+        let mut ide_results = None;
         loop {
             line.clear();
             let n = reader
@@ -188,7 +196,70 @@ impl Service {
                 }
             }
             match request {
-                Ok(Request::Query { .. }) => {}
+                Ok(Request::Query { .. }) => {
+                    ide_results = None;
+                }
+                Ok(Request::IdeQuery { id, command }) => {
+                    let result = if peer.bar() {
+                        integrations::find(&command).map(|ide| {
+                            let config = self.cat.config.read().unwrap().clone();
+                            (ide, ide.sessions(&self.cat.home, &config))
+                        })
+                    } else {
+                        None
+                    };
+                    let (sessions, state) = match result {
+                        Some((ide, Ok(mut rows))) => {
+                            rows.truncate(integrations::MAX_SESSIONS);
+                            let summaries = rows.iter().map(|row| row.summary.clone()).collect();
+                            ide_results = Some((id, ide, rows));
+                            (summaries, IdeState::Ready)
+                        }
+                        failure => {
+                            ide_results = None;
+                            (
+                                vec![],
+                                failure
+                                    .and_then(|(_, result)| result.err())
+                                    .unwrap_or(IdeState::Unavailable),
+                            )
+                        }
+                    };
+                    send(
+                        &tx,
+                        Event::IdeResults {
+                            id,
+                            sessions,
+                            state,
+                        },
+                    )?;
+                }
+                Ok(Request::IdeStart { id, command, text }) => {
+                    let text = text.trim();
+                    let result = if !peer.bar() || text.is_empty() || text.len() > 64 * 1024 {
+                        Err("Invalid IDE task".into())
+                    } else {
+                        integrations::find(&command)
+                            .ok_or("Unknown IDE command".into())
+                            .and_then(|ide| {
+                                let config = self.cat.config.read().unwrap().clone();
+                                ide.start(&self.cat.home, &config, text)
+                            })
+                    };
+                    send(&tx, acted(id, result))?;
+                }
+                Ok(Request::IdeOpen { id, query, item }) => {
+                    let result = if peer.bar()
+                        && let Some((current, ide, rows)) = &ide_results
+                        && query == *current
+                        && let Some(row) = rows.get(item)
+                    {
+                        ide.open(&row.target)
+                    } else {
+                        Err("IDE session is no longer available".into())
+                    };
+                    send(&tx, acted(id, result))?;
+                }
                 Ok(Request::Hello { v }) => {
                     if v != VERSION {
                         send(&tx, error("unsupported protocol version"))?;
@@ -203,6 +274,7 @@ impl Service {
                             version: env!("CARGO_PKG_VERSION").into(),
                             agent: agents.first().copied(),
                             agents,
+                            integrations: integrations::list(&self.cat.home),
                         },
                     )?;
                     if !subscribed {
@@ -216,14 +288,7 @@ impl Service {
                 Ok(Request::Status) => send(&tx, self.status())?,
                 Ok(Request::Act { id, item, action }) => {
                     let result = self.cat.act(&last, item, action);
-                    send(
-                        &tx,
-                        Event::Acted {
-                            id,
-                            ok: result.is_ok(),
-                            error: result.err(),
-                        },
-                    )?
+                    send(&tx, acted(id, result))?
                 }
                 Ok(r) => {
                     if let Err(e) = self.hub.request(&self.cat, &peer, &last, r) {

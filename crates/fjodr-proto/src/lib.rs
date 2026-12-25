@@ -68,6 +68,16 @@ pub enum Request {
         item: String,
         action: Action,
     },
+    #[serde(rename = "ide.query")]
+    IdeQuery { id: u64, command: String },
+    #[serde(rename = "ide.start")]
+    IdeStart {
+        id: u64,
+        command: String,
+        text: String,
+    },
+    #[serde(rename = "ide.open")]
+    IdeOpen { id: u64, query: u64, item: usize },
     #[serde(rename = "status")]
     Status,
     /// Starts the agent ahead of the first question. `None` keeps the current or default one.
@@ -115,6 +125,14 @@ pub enum Event {
         version: String,
         agents: Vec<Agent>,
         agent: Option<Agent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        integrations: Vec<Integration>,
+    },
+    #[serde(rename = "ide.results")]
+    IdeResults {
+        id: u64,
+        sessions: Vec<IdeSession>,
+        state: IdeState,
     },
     #[serde(rename = "results")]
     Results {
@@ -191,6 +209,35 @@ pub enum Event {
     /// A project question is waiting. The message was not sent.
     #[serde(rename = "ai.project")]
     AiProject(ProjectAsk),
+}
+
+/// Command advertised by a built-in IDE integration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Integration {
+    pub command: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdeSession {
+    pub title: String,
+    pub state: IdeSessionState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdeSessionState {
+    NeedsInput,
+    Active,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdeState {
+    Ready,
+    Closed,
+    NeedsProject,
+    Unavailable,
 }
 
 /// The answer names the same `request`.
