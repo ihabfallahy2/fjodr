@@ -120,12 +120,12 @@ fn parse(raw: &[u8], network: bool, uuid: &HashMap<PathBuf, std::ffi::OsString>)
                 "/proc",
                 "/sys",
                 "/dev",
-                "/tmp",
                 "/var/lib/docker",
                 "/var/lib/containers",
             ]
             .iter()
             .any(|p| root.starts_with(p))
+            || root.starts_with("/tmp") && source().starts_with("/proc")
             || root.starts_with("/run") && !root.starts_with("/run/media")
             || root == Path::new("/boot") && fs == b"vfat"
         {

@@ -1,0 +1,246 @@
+#![cfg(debug_assertions)]
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::PathBuf,
+    process::{Child, Command},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+struct Temp {
+    home: PathBuf,
+    child: Option<Child>,
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+impl Temp {
+    fn new(name: &str) -> Self {
+        let home = std::env::temp_dir().join(format!("fjodr-{}-{name}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        fs::create_dir_all(home.join(".config/fjodr")).unwrap();
+        fs::create_dir(home.join("tree")).unwrap();
+        fs::write(home.join("mountinfo"), "").unwrap();
+        Self { home, child: None }
+    }
+    fn config(&self, extra: &str) {
+        fs::write(
+            self.home.join("next"),
+            format!("roots=['{}/tree']\n{extra}", self.home.display()),
+        )
+        .unwrap();
+        fs::rename(
+            self.home.join("next"),
+            self.home.join(".config/fjodr/config.toml"),
+        )
+        .unwrap()
+    }
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fjodr"));
+        c.env_clear()
+            .env("PATH", "/usr/bin")
+            .env("HOME", &self.home)
+            .env("XDG_RUNTIME_DIR", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("XDG_DATA_HOME", self.home.join(".local/share"))
+            .env("XDG_STATE_HOME", self.home.join(".local/state"))
+            .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            .env("FJODR_TEST_MOUNTINFO", self.home.join("mountinfo"))
+            .env("FJODR_TEST_AGENT_PID", std::process::id().to_string());
+        c
+    }
+    fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            c.wait().unwrap();
+        }
+    }
+    fn start(&mut self) -> Client {
+        self.child = Some(self.cmd().arg("service").spawn().unwrap());
+        self.connect()
+    }
+    fn connect(&self) -> Client {
+        for _ in 0..200 {
+            if let Ok(s) = UnixStream::connect(self.home.join("fjodr.sock")) {
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                return Client(BufReader::new(s));
+            }
+            sleep(Duration::from_millis(10))
+        }
+        panic!("no socket")
+    }
+}
+struct Client(BufReader<UnixStream>);
+impl Client {
+    fn send(&mut self, b: &[u8]) {
+        self.0.get_mut().write_all(b).unwrap()
+    }
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn ask(&mut self, v: Value) -> Value {
+        self.send(format!("{v}\n").as_bytes());
+        self.read()
+    }
+    fn query(&mut self, q: &str) -> Value {
+        self.ask(json!({"op":"query","id":1,"q":q}))
+    }
+    fn wait(&mut self, q: &str, count: usize) {
+        let start = Instant::now();
+        loop {
+            let r = self.query(q);
+            if r["items"].as_array().unwrap().len() == count && r["indexing"] == false {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "timed out {q}: {r}"
+            );
+            sleep(Duration::from_millis(10))
+        }
+    }
+}
+#[test]
+fn lifecycle() {
+    let mut t = Temp::new("life");
+    t.config("unknown_setting=true");
+    let root = t.home.join("tree");
+    for folder in [
+        "target",
+        "credentials",
+        "snapshots",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".git",
+        "node_modules",
+        ".cache",
+        ".snapshots",
+    ] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::File::create(root.join(folder).join("sample")).unwrap();
+    }
+    for name in [".env.local", "private.key", "credentials.json", "apple"] {
+        fs::File::create(root.join(name)).unwrap();
+    }
+    let mut c = t.start();
+    c.wait("sample", 3);
+    for q in ["env", "key", "json"] {
+        c.wait(q, 0)
+    }
+    assert_eq!(
+        t.home
+            .join("fjodr.sock")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        t.home
+            .join(".cache/fjodr")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(!t.cmd().arg("service").output().unwrap().status.success());
+    let out = t
+        .cmd()
+        .args(["find", "apple", "--json", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["items"][0]["title"],
+        "apple"
+    );
+    fs::File::create(root.join("banana")).unwrap();
+    c.wait("banana", 1);
+    fs::rename(root.join("banana"), root.join("cherry")).unwrap();
+    c.wait("banana", 0);
+    c.wait("cherry", 1);
+    fs::remove_file(root.join("cherry")).unwrap();
+    c.wait("cherry", 0);
+    t.config("exclusions=['target']");
+    c.wait("sample", 2);
+    assert!(
+        t.cmd()
+            .arg("rescan")
+            .arg(&root)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    c.wait("apple", 1);
+    t.stop();
+    for entry in fs::read_dir(t.home.join(".cache/fjodr")).unwrap() {
+        fs::write(entry.unwrap().path(), b"corrupt").unwrap()
+    }
+    let mut c = t.start();
+    c.wait("sample", 2);
+}
+#[test]
+fn hostile_and_slow_clients() {
+    let mut t = Temp::new("socket");
+    t.config("");
+    fs::File::create(t.home.join("tree/orange")).unwrap();
+    let mut c = t.start();
+    c.wait("orange", 1);
+    assert_eq!(c.ask(json!({"op":"hello","v":1}))["ev"], "hello");
+    for v in [
+        json!({"op":"ai.send","text":"hello"}),
+        json!({"op":"ai.decide","request":"x","allow":true}),
+    ] {
+        assert_eq!(c.ask(v)["message"], "untrusted agent peer");
+    }
+    c.send(b"\xff\n");
+    assert_eq!(c.read()["ev"], "error");
+    c.send(
+        b"{\"op\":\"query\",\"id\":2,\"q\":\"or\"}\n{\"op\":\"query\",\"id\":3,\"q\":\"orange\"}\n",
+    );
+    let r = c.read();
+    assert_eq!(r["id"], 3);
+    let id = &r["items"][0]["id"];
+    let act = json!({"op":"act","action":"open","id":9,"item":id});
+    assert_eq!(t.connect().ask(act.clone())["error"], "unknown item");
+    c.query("other");
+    assert_eq!(c.ask(act)["error"], "unknown item");
+    let mut huge = t.connect();
+    huge.send(&vec![b'a'; fjodr_proto::MAX_LINE + 1]);
+    assert!(matches!(huge.0.read(&mut [0]), Ok(0) | Err(_)));
+    let mut slow = t.connect();
+    slow.send(b"{\"op\":\"status\"}\n".repeat(800).as_slice());
+    c.wait("orange", 1);
+}
+#[test]
+fn mount_returns() {
+    let mut t = Temp::new("mount");
+    let file = t.home.join("mountinfo");
+    let row = format!(
+        "1 0 0:1 / {}/tree rw - ext4 synthetic rw\n",
+        t.home.display()
+    );
+    fs::write(&file, &row).unwrap();
+    fs::File::create(t.home.join("tree/plum")).unwrap();
+    let mut c = t.start();
+    c.wait("plum", 1);
+    fs::write(&file, "").unwrap();
+    c.wait("plum", 0);
+    fs::write(&file, row).unwrap();
+    c.wait("plum", 1);
+}
