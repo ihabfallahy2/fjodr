@@ -32,7 +32,7 @@ while (($#)); do
   shift
 done
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 for tool in cargo systemctl omarchy install cp mv mktemp grep awk realpath sleep; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -127,7 +127,13 @@ rollback() {
   echo "install.sh: installation failed; previous fjodr files restored" >&2
 }
 
-trap 'status=$?; if ((REPLACED)); then rollback; fi; rm -rf "$BACKUP" "$STAGING"; exit "$status"' EXIT
+finish() {
+  local status=$?
+  if ((REPLACED)); then rollback; fi
+  rm -rf "$BACKUP" "$STAGING"
+  exit "$status"
+}
+trap finish EXIT
 
 mkdir -p "$BACKUP/binary" "$BACKUP/unit" "$BACKUP/plugin"
 if had "$BINARY"; then cp -a "$BINARY" "$BACKUP/binary/fjodr"; fi
