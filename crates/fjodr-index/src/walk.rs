@@ -1,0 +1,183 @@
+use super::{
+    ScanOptions, ScanStats,
+    segment::{ROOT, Row},
+};
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags};
+use std::{
+    ffi::OsStr,
+    io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::{Condvar, Mutex},
+};
+
+struct Job {
+    path: PathBuf,
+    id: u32,
+    penalty: u16,
+    depth: u16,
+}
+#[derive(Default)]
+struct State {
+    jobs: Vec<Job>,
+    active: usize,
+    rows: Vec<Row>,
+    stats: ScanStats,
+}
+
+const FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+pub fn walk(root: &Path, out: &Path, opt: &ScanOptions) -> io::Result<(Vec<Row>, ScanStats)> {
+    use std::os::unix::fs::MetadataExt;
+    let denied: std::collections::HashSet<_> = opt
+        .exclude_paths
+        .iter()
+        .filter_map(|p| p.symlink_metadata().ok())
+        .map(|m| (m.dev(), m.ino()))
+        .collect();
+    let fd = fs::openat2(
+        fs::CWD,
+        root,
+        FLAGS,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let root_stat = fs::fstat(&fd)?;
+    let dev = root_stat.st_dev;
+    if denied.contains(&(dev, root_stat.st_ino))
+        || opt.exclude_paths.iter().any(|p| root.starts_with(p))
+    {
+        return Ok((vec![], ScanStats::default()));
+    }
+    let state = Mutex::new(State {
+        jobs: vec![Job {
+            path: root.into(),
+            id: ROOT,
+            penalty: 0,
+            depth: 0,
+        }],
+        ..State::default()
+    });
+    let wake = Condvar::new();
+    let worker = || loop {
+        let job = {
+            let mut st = state.lock().unwrap();
+            loop {
+                if let Some(job) = st.jobs.pop() {
+                    st.active += 1;
+                    break job;
+                }
+                if st.active == 0 {
+                    return;
+                }
+                st = wake.wait(st).unwrap();
+            }
+        };
+        let mut rows = Vec::new();
+        let mut jobs = Vec::new();
+        let mut skipped = 0;
+        let mut read = || -> io::Result<()> {
+            let path = job.path.strip_prefix(root).unwrap();
+            let dir = if path.as_os_str().is_empty() {
+                Dir::read_from(&fd)?
+            } else {
+                Dir::new(fs::openat2(
+                    &fd,
+                    path,
+                    FLAGS,
+                    Mode::empty(),
+                    ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV | ResolveFlags::BENEATH,
+                )?)?
+            };
+            let handle = rustix::io::dup(dir.fd()?)?;
+            for entry in dir {
+                let entry = entry?;
+                let name = OsStr::from_bytes(entry.file_name().to_bytes());
+                if name == "."
+                    || name == ".."
+                    || opt.exclude_names.iter().any(|n| name == n.as_str())
+                {
+                    continue;
+                }
+                let path = job.path.join(name);
+                if path == out || opt.exclude_paths.contains(&path) {
+                    continue;
+                }
+                let Ok(st) = fs::statat(&handle, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                else {
+                    skipped += 1;
+                    continue;
+                };
+                if st.st_dev != dev || denied.contains(&(st.st_dev, st.st_ino)) {
+                    continue;
+                }
+                let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+                let penalty = job.penalty.max(match name.to_str().unwrap_or("") {
+                    ".cache"
+                    | "node_modules"
+                    | "Windows"
+                    | "Program Files"
+                    | "Program Files (x86)"
+                    | "AppData"
+                    | "System Volume Information"
+                    | "usr"
+                    | "proc"
+                    | "sys"
+                    | "var" => 4000,
+                    _ if name.as_bytes().starts_with(b".") => 2000,
+                    _ => 0,
+                });
+                let depth = job.depth + 1;
+                let home = opt.home.as_ref().is_some_and(|p| path.starts_with(p));
+                if is_dir {
+                    jobs.push(Job {
+                        path,
+                        id: rows.len() as u32,
+                        penalty,
+                        depth,
+                    })
+                }
+                rows.push(Row {
+                    name: name.as_bytes().to_vec(),
+                    parent: job.id,
+                    size: st.st_size as u64,
+                    modified: st.st_mtime,
+                    is_dir,
+                    depth,
+                    quality: 6000 - penalty - if home { 0 } else { 1000 } - depth.min(100) * 5,
+                });
+            }
+            Ok(())
+        };
+        if read().is_err() {
+            skipped += 1
+        }
+        let mut st = state.lock().unwrap();
+        let base = st.rows.len() as u32;
+        for mut j in jobs {
+            j.id += base;
+            st.jobs.push(j)
+        }
+        st.rows.extend(rows);
+        st.stats.skipped += skipped;
+        st.active -= 1;
+        wake.notify_all();
+    };
+    let n = if opt.threads == 0 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    } else {
+        opt.threads.min(32)
+    };
+    std::thread::scope(|s| {
+        for _ in 1..n {
+            s.spawn(worker);
+        }
+        worker()
+    });
+    let mut st = state.into_inner().unwrap();
+    st.stats.entries = st.rows.len() as u64;
+    Ok((st.rows, st.stats))
+}

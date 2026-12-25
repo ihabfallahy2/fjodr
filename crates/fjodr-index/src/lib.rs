@@ -1,4 +1,9 @@
-//! File index and search. This is the agreed public API; the implementation is pending.
+//! File index and search.
+mod search;
+mod segment;
+use std::collections::{HashMap, HashSet};
+mod text;
+mod walk;
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +29,10 @@ pub struct ScanStats {
 /// Walks one file system, without crossing into others, and writes a segment to `out`
 /// atomically (temporary file, then rename). Meant to run in its own short-lived process, so
 /// its memory goes back to the system.
-pub fn scan(_root: &Path, _out: &Path, _options: &ScanOptions) -> std::io::Result<ScanStats> {
-    todo!()
+pub fn scan(root: &Path, out: &Path, options: &ScanOptions) -> std::io::Result<ScanStats> {
+    let (rows, stats) = walk::walk(root, out, options)?;
+    segment::write(out, rows)?;
+    Ok(stats)
 }
 
 /// One hit, ready to show. Search never touches the indexed drive, which may be asleep.
@@ -37,7 +44,7 @@ pub struct Hit {
     pub modified: i64,
     /// Comparable between segments; higher is better.
     pub score: i32,
-    /// Matched byte ranges of the file name (lossy UTF-8 form).
+    /// Matched half-open byte ranges of the file name (lossy UTF-8 form).
     pub matches: Vec<(u32, u32)>,
 }
 
@@ -57,18 +64,29 @@ pub enum Change {
 
 /// A memory-mapped segment plus the changes since its scan. `search` takes `&self` and may run
 /// from several threads.
-pub struct Index {}
+pub struct Index {
+    segment: segment::Segment,
+    root: PathBuf,
+    removed: HashSet<PathBuf>,
+    updated: HashMap<PathBuf, (bool, u64, i64)>,
+}
 
 impl Index {
     /// Opens a segment written by `scan`. A damaged or old one is an error, never a panic or
     /// undefined behaviour. `root` is where the drive is mounted now, which can differ from
     /// where it was when scanned.
-    pub fn open(_segment: &Path, _root: &Path) -> std::io::Result<Index> {
-        todo!()
+    pub fn open(segment: &Path, root: &Path) -> std::io::Result<Index> {
+        Ok(Self {
+            segment: segment::Segment::open(segment)?,
+            root: root.into(),
+            removed: HashSet::new(),
+            updated: HashMap::new(),
+        })
     }
 
+    /// Entries in the immutable scan, before pending changes.
     pub fn len(&self) -> u64 {
-        todo!()
+        self.segment.n as u64
     }
 
     pub fn is_empty(&self) -> bool {
@@ -77,16 +95,31 @@ impl Index {
 
     /// Best `limit` hits, best first. Words are separated by spaces and all must match: at least
     /// one in the name, the others in the name or any folder above. Case and accents are ignored.
-    pub fn search(&self, _query: &str, _limit: usize) -> Vec<Hit> {
-        todo!()
+    pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
+        search::run(self, query, limit)
     }
 
-    pub fn apply(&mut self, _change: Change) {
-        todo!()
+    pub fn apply(&mut self, change: Change) {
+        match change {
+            Change::Remove { path } if path.starts_with(&self.root) => {
+                self.updated.retain(|p, _| !p.starts_with(&path));
+                self.removed.retain(|p| !p.starts_with(&path));
+                self.removed.insert(path);
+            }
+            Change::Upsert {
+                path,
+                is_dir,
+                size,
+                modified,
+            } if path.starts_with(&self.root) => {
+                self.updated.insert(path, (is_dir, size, modified));
+            }
+            _ => {}
+        }
     }
 
     /// Changes held in memory; past a few thousand the caller rescans.
     pub fn pending(&self) -> usize {
-        todo!()
+        self.removed.len() + self.updated.len()
     }
 }

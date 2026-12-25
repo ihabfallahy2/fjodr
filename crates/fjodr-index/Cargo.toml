@@ -10,3 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+memmap2 = "0.9"
+crc32fast = "1"
+unicode-normalization = "0.1"
+rustix = { version = "1", features = ["fs"] }
