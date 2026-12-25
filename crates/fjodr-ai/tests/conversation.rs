@@ -41,11 +41,13 @@ impl Harness {
         let conv = Conversation::new(
             Options {
                 agents: vec![(agent, bin)],
-                claude_model: None,
-                codex_model: None,
+                claude: fjodr_ai::ModelSet::claude_defaults(),
+                codex: fjodr_ai::ModelSet::codex_defaults(),
                 workdir: dir.join("work"),
                 idle_timeout: 30,
                 confirm_timeout: 5,
+                project_folder: None,
+                t3: None,
             },
             Box::new(move |ev| {
                 events2.lock().unwrap().push(ev.clone());
@@ -172,11 +174,13 @@ fn missing_agent_is_a_clear_error() {
     let conv = Conversation::new(
         Options {
             agents: vec![(Agent::Claude, dir.join("no-such-claude"))],
-            claude_model: None,
-            codex_model: None,
+            claude: fjodr_ai::ModelSet::claude_defaults(),
+            codex: fjodr_ai::ModelSet::codex_defaults(),
             workdir: dir.join("work"),
             idle_timeout: 30,
             confirm_timeout: 5,
+            project_folder: None,
+            t3: None,
         },
         Box::new(move |ev| {
             let _ = tx.send(ev);

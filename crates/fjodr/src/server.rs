@@ -251,6 +251,14 @@ pub fn run(home: PathBuf) -> io::Result<()> {
     ] {
         config::private(&home.join(p))?
     }
+    // A scan that was killed, at shutdown for example, leaves its unfinished file.
+    for entry in std::fs::read_dir(home.join(".cache/fjodr"))?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".fjodr-") && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let cat = Arc::new(Catalog {
         apps: RwLock::new(Apps::load(&home)),
         history: Mutex::new(Catalog::history(&home, &c)),

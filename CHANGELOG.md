@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0
+
+- fjodr picks the model for each message: a light one for short questions, a standard one for files
+  and changes, a strong one for projects. The bar shows it, and Ctrl+M changes it.
+- A request for a new project can open in T3 Code. Set `project_folder` to turn this on.
+- When an agent runs out of quota, the message goes to the other one, and the bar says so. Attached
+  files never go along.
+- A question asked from the search starts a new conversation after 10 minutes without use.
+- Stopping an answer really ends it before the next message goes out.
+- Writing while a confirmation appears can no longer answer it, not even with the space bar.
+- Creating a file in a folder that does not exist yet asks, instead of being refused in silence.
+- exFAT drives are read with far less processor time. Drives that stay connected are not read again
+  when the service restarts.
+- The service uses less memory after it has read many folders.
+
 ## 0.1.0
 
 First release.

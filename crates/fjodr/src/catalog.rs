@@ -30,6 +30,8 @@ pub struct Volume {
     pub opening: bool,
     pub busy: bool,
     pub dirty: bool,
+    /// Not scanned since the service started: changes made while it was off may be missing.
+    pub gap: bool,
     pub failures: u32,
     pub changes: Vec<Change>,
     pub generation: u64,

@@ -59,14 +59,7 @@ fn resolve(path: &Path, home: &Path, write: bool) -> Option<PathBuf> {
     // The kernel must follow symlinks before interpreting any subsequent "..".
     let real = match path.canonicalize() {
         Ok(p) => p,
-        Err(_)
-            if write
-                && path
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            path.parent()?.canonicalize().ok()?.join(path.file_name()?)
-        }
+        Err(_) if write => new_target(path)?,
         Err(_) => return None,
     };
     (!secret(&real)).then_some(real)
@@ -158,6 +151,22 @@ fn names_secret(text: &str) -> bool {
         })
 }
 
+/// Where a file that does not exist yet would be: its folders may be missing too. A link to nowhere
+/// or a ".." after a missing folder says nothing certain about the place.
+fn new_target(path: &Path) -> Option<PathBuf> {
+    let mut missing = vec![];
+    let mut at = path;
+    while let Err(e) = at.symlink_metadata() {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+        missing.push(at.file_name()?);
+        at = at.parent()?;
+    }
+    let base = at.canonicalize().ok().filter(|p| p.is_dir())?;
+    Some(missing.iter().rev().fold(base, |p, name| p.join(name)))
+}
+
 #[cfg(test)]
 mod table {
     use super::*;
@@ -231,13 +240,28 @@ mod table {
         ] {
             assert_eq!(judge(&Op::Read(name.into()), &ctx), want);
         }
-        for name in ["missing/new", "dangling", "link/../.ssh/new"] {
-            assert_eq!(judge(&Op::Write(vec![name.into()]), &ctx), Verdict::Deny);
+        for name in [
+            "dangling",
+            "dangling/new",
+            "link/../.ssh/new",
+            "link/../.ssh/deep/new",
+            "missing/../new",
+            "missing/.ssh/new",
+            "note.txt/new",
+        ] {
+            assert_eq!(
+                judge(&Op::Write(vec![name.into()]), &ctx),
+                Verdict::Deny,
+                "{name}"
+            );
         }
-        assert_eq!(
-            judge(&Op::Write(vec!["new".into()]), &ctx),
-            Verdict::Confirm
-        );
+        for name in ["new", "missing/deep/new"] {
+            assert_eq!(
+                judge(&Op::Write(vec![name.into()]), &ctx),
+                Verdict::Confirm,
+                "{name}"
+            );
+        }
         let outside = tmp.0.join("outside.txt");
         ctx.attached.push(Attachment::pin(&outside, &home).unwrap());
         assert_eq!(judge(&Op::Read(outside.clone()), &ctx), Verdict::Allow);

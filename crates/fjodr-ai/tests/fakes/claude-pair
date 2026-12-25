@@ -1,6 +1,17 @@
 #!/bin/sh
 # Asks for two commands at once, as the agents do, and ends after both answers.
-read -r line
+# A set_model request may arrive before the user message.
+while read -r line; do
+  case $line in
+    *set_model*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"model":"claude-haiku"}}}'
+      ;;
+    *'"type":"user"'*|*'"type": "user"'*)
+      break
+      ;;
+  esac
+done
 echo '{"type":"control_request","request_id":"one","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch first"}}}'
 echo '{"type":"control_request","request_id":"two","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch second"}}}'
 read -r one

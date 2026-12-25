@@ -14,6 +14,38 @@ pub enum Agent {
     Codex,
 }
 
+/// How hard a question is. Auto mode never lowers it inside one conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    Light,
+    Standard,
+    Strong,
+}
+
+/// What the user picked for this conversation. `Fixed` is a model named in the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Choice {
+    Auto,
+    Light,
+    Standard,
+    Strong,
+    Fixed,
+}
+
+/// Answer to a pending project question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectAnswer {
+    /// Start a T3 Code thread with the message.
+    T3,
+    /// Send the message here, at the strong tier.
+    Here,
+    /// Dismiss the panel; the text stays in the bar.
+    Back,
+}
+
 /// From the bar to the service.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op")]
@@ -58,6 +90,15 @@ pub enum Request {
     /// Forgets the conversation.
     #[serde(rename = "ai.new")]
     AiNew,
+    /// Model choice for this conversation. Ignored when the configuration names a fixed model.
+    #[serde(rename = "ai.choose")]
+    AiChoose { choice: Choice },
+    /// Answers a pending project question. Only the bar may send this.
+    #[serde(rename = "ai.project")]
+    AiProject {
+        request: String,
+        answer: ProjectAnswer,
+    },
 }
 
 fn default_limit() -> usize {
@@ -102,6 +143,12 @@ pub enum Event {
         agent: Option<Agent>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<Tier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<Choice>,
     },
     /// The whole conversation, for a bar that connects late.
     #[serde(rename = "ai.snapshot")]
@@ -110,6 +157,15 @@ pub enum Event {
         state: AiState,
         entries: Vec<Entry>,
         pending: Vec<Confirm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<Tier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<Choice>,
+        /// A project question that is waiting for the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectAsk>,
     },
     /// Text to append to the current answer. Markdown.
     #[serde(rename = "ai.text")]
@@ -125,6 +181,23 @@ pub enum Event {
     AiResolved { request: String, allow: bool },
     #[serde(rename = "ai.done")]
     AiDone { stopped: bool },
+    /// A notice the bar translates from `code` and `values`.
+    #[serde(rename = "ai.notice")]
+    AiNotice {
+        code: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        values: Vec<String>,
+    },
+    /// A project question is waiting. The message was not sent.
+    #[serde(rename = "ai.project")]
+    AiProject(ProjectAsk),
+}
+
+/// The answer names the same `request`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectAsk {
+    pub request: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -210,9 +283,18 @@ pub enum AiState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Entry {
-    User { text: String },
-    Assistant { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
     Step(Step),
+    Notice {
+        code: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        values: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,6 +374,42 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Event::AiStep(step)).unwrap(),
             r#"{"ev":"ai.step","id":"1","kind":"command","detail":"ls","status":"running"}"#
+        );
+        let old: Event = serde_json::from_str(
+            r#"{"ev":"ai.snapshot","agent":"claude","state":"ready","entries":[],"pending":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            Event::AiSnapshot {
+                model: None,
+                project: None,
+                ..
+            }
+        ));
+        let r: Request = serde_json::from_str(r#"{"op":"ai.choose","choice":"auto"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::AiChoose {
+                choice: Choice::Auto
+            }
+        );
+        let r: Request =
+            serde_json::from_str(r#"{"op":"ai.project","request":"a","answer":"here"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::AiProject {
+                request: "a".into(),
+                answer: ProjectAnswer::Here
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&Entry::Notice {
+                code: "quota.switch".into(),
+                values: vec!["Claude".into(), "Codex".into()],
+            })
+            .unwrap(),
+            r#"{"type":"notice","code":"quota.switch","values":["Claude","Codex"]}"#
         );
     }
 }

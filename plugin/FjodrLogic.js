@@ -203,7 +203,65 @@ function validateEntry(raw) {
       status: step.status
     }
   }
+  if (raw.type === "notice") {
+    var code = sanitizePlainText(raw.code, 64)
+    if (!code) return null
+    var values = []
+    if (Array.isArray(raw.values)) {
+      for (var n = 0; n < raw.values.length && values.length < 8; n++) {
+        values.push(sanitizePlainText(raw.values[n], 4000))
+      }
+    }
+    return { type: "notice", code: code, values: values }
+  }
   return null
+}
+
+function validChoice(val) {
+  return val === "auto" || val === "light" || val === "standard" || val === "strong" || val === "fixed" ? val : null
+}
+
+function validTier(val) {
+  return val === "light" || val === "standard" || val === "strong" ? val : null
+}
+
+function nextChoice(choice) {
+  if (choice === "auto") return "light"
+  if (choice === "light") return "standard"
+  if (choice === "standard") return "strong"
+  return "auto"
+}
+
+// A question about a project, or null. The answer names its request.
+function validateProject(raw) {
+  if (!raw || typeof raw !== "object") return null
+  var request = sanitizePlainText(raw.request, 128)
+  var text = sanitizePlainText(raw.text, MAX_MARKDOWN_LEN)
+  return request && text ? { request: request, text: text } : null
+}
+
+// One line for a step: "Bash\ncommand: ls -l\ndescription: List" is "ls -l · description: List".
+function stepLine(detail) {
+  var lines = String(detail || "").slice(0, 2000).split("\n").map(function(l) { return l.trim() })
+  lines = lines.filter(function(l) { return l.length > 0 })
+  if (lines.length > 1) lines.shift()
+  // The path says more about a written file than its text does.
+  var path = lines.filter(function(l) { return /^(file_path|notebook_path): /.test(l) })
+  if (path.length === 1) lines = path
+  if (lines.length > 0) lines[0] = lines[0].replace(/^(command|file_path|notebook_path|pattern|url|query): /, "")
+  return lines.join(" · ").slice(0, 300)
+}
+
+function noticeText(strings, code, values) {
+  if (!strings) return String(code || "")
+  var key = "notice." + String(code || "")
+  var text = strings.t(key)
+  if (!text || text === key) text = String(code || "")
+  var vals = Array.isArray(values) ? values : []
+  for (var i = 0; i < vals.length; i++) {
+    text = text.arg(vals[i])
+  }
+  return text
 }
 
 function validateDrive(raw) {
@@ -301,7 +359,10 @@ function parseServerEvent(line) {
       ev: "ai.state",
       state: typeof obj.state === "string" && VALID_AI_STATES[obj.state] ? obj.state : "idle",
       agent: validAgent(obj.agent),
-      error: typeof obj.error === "string" ? sanitizePlainText(obj.error, MAX_SUBTITLE_LEN) : ""
+      error: typeof obj.error === "string" ? sanitizePlainText(obj.error, MAX_SUBTITLE_LEN) : "",
+      model: typeof obj.model === "string" ? sanitizePlainText(obj.model, 64) : "",
+      tier: validTier(obj.tier),
+      choice: validChoice(obj.choice)
     }
   }
 
@@ -325,7 +386,11 @@ function parseServerEvent(line) {
       agent: validAgent(obj.agent),
       state: typeof obj.state === "string" && VALID_AI_STATES[obj.state] ? obj.state : "idle",
       entries: entries,
-      pending: pending
+      pending: pending,
+      model: typeof obj.model === "string" ? sanitizePlainText(obj.model, 64) : "",
+      tier: validTier(obj.tier),
+      choice: validChoice(obj.choice),
+      project: validateProject(obj.project)
     }
   }
 
@@ -365,6 +430,20 @@ function parseServerEvent(line) {
       ev: "ai.done",
       stopped: obj.stopped === true
     }
+  }
+
+  if (ev === "ai.notice") {
+    var notice = validateEntry({ type: "notice", code: obj.code, values: obj.values })
+    if (!notice) return null
+    notice.ev = "ai.notice"
+    return notice
+  }
+
+  if (ev === "ai.project") {
+    var project = validateProject(obj)
+    if (!project) return null
+    project.ev = "ai.project"
+    return project
   }
 
   return null
@@ -537,6 +616,10 @@ function conversationIsOld(entries, unfinished, lastActivityMs, nowMs) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     conversationIsOld: conversationIsOld,
+    nextChoice: nextChoice,
+    noticeText: noticeText,
+    validateProject: validateProject,
+    stepLine: stepLine,
     PROTO_VERSION: PROTO_VERSION,
     MAX_DETAIL_LEN: MAX_DETAIL_LEN,
     MAX_REASON_LEN: MAX_REASON_LEN,

@@ -184,4 +184,57 @@ assert.strictEqual(
   assert.strictEqual(L.conversationIsOld(0, false, 0, 11 * min), false);
 }
 
+// 9. routing snapshot, notices, project question, old snapshots stay valid
+{
+  const oldSnap = L.parseServerEvent(JSON.stringify({
+    ev: "ai.snapshot",
+    agent: "claude",
+    state: "ready",
+    entries: [],
+    pending: []
+  }));
+  assert.strictEqual(oldSnap.model, "");
+  assert.strictEqual(oldSnap.project, null);
+
+  const snap = L.parseServerEvent(JSON.stringify({
+    ev: "ai.snapshot",
+    agent: "claude",
+    state: "ready",
+    entries: [{ type: "notice", code: "quota.switch", values: ["Claude", "Codex"] }],
+    pending: [],
+    model: "Haiku",
+    tier: "light",
+    choice: "auto",
+    project: { request: "r1", text: "Create a new project" }
+  }));
+  assert.strictEqual(snap.model, "Haiku");
+  assert.strictEqual(snap.choice, "auto");
+  assert.deepStrictEqual(snap.project, { request: "r1", text: "Create a new project" });
+  assert.strictEqual(snap.entries[0].type, "notice");
+  assert.deepStrictEqual(snap.entries[0].values, ["Claude", "Codex"]);
+
+  const notice = L.parseServerEvent(JSON.stringify({
+    ev: "ai.notice",
+    code: "model.default",
+    values: ["no-such-model"]
+  }));
+  assert.strictEqual(notice.code, "model.default");
+
+  const project = L.parseServerEvent(JSON.stringify({
+    ev: "ai.project",
+    request: "r2",
+    text: "build a website"
+  }));
+  assert.strictEqual(project.text, "build a website");
+  assert.strictEqual(project.request, "r2");
+  assert.strictEqual(L.parseServerEvent(JSON.stringify({ ev: "ai.project", text: "no request" })), null);
+  assert.strictEqual(L.stepLine("Bash\ncommand: ls -l\ndescription: List"), "ls -l · description: List");
+  assert.strictEqual(L.stepLine("rg -n x"), "rg -n x");
+  assert.strictEqual(L.stepLine("Write\ncontent:\n  hi\nfile_path: /a/b.txt"), "/a/b.txt");
+  assert.ok(L.stepLine("Write\nfile_path: /a\ncontent: " + "x\n".repeat(5000)).length <= 300);
+
+  assert.strictEqual(L.nextChoice("auto"), "light");
+  assert.strictEqual(L.nextChoice("strong"), "auto");
+}
+
 console.log("All FjodrLogic tests passed.");

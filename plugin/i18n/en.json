@@ -5,6 +5,7 @@
   "a11y.aiTranscript": "AI conversation",
   "a11y.confirmDetail": "Requested action details",
   "a11y.agentSwitch": "Switch AI agent",
+  "a11y.modelSwitch": "Cycle model choice",
 
   "search.placeholder": "Search files, apps, or ask AI…",
   "search.noResults": "No matching files or apps for \"%1\"",
@@ -64,6 +65,28 @@
   "hint.escClose": "Esc Close",
   "hint.escClear": "Esc Clear",
 
-  "hints.ai": "↵ Send · Ctrl+. Stop · Ctrl+L New · Esc Search",
-  "hints.confirm": "←/→ Choose · ↵ Confirm · Esc Deny"
+  "hints.ai": "↵ Send · Ctrl+M Model · Ctrl+. Stop · Ctrl+L New · Esc Search",
+  "hints.confirm": "←/→ Choose · ↵ Confirm · Esc Deny",
+  "hints.project": "←/→ Choose · ↵ Answer · Esc Back",
+
+  "choice.auto": "Auto",
+  "choice.light": "Light",
+  "choice.standard": "Standard",
+  "choice.strong": "Strong",
+  "choice.fixed": "Fixed",
+
+  "project.title": "This looks like a project",
+  "project.here": "Answer here",
+  "project.t3": "Open in T3 Code",
+
+  "notice.model.default": "The model %1 is not available. This turn uses the agent's default.",
+  "notice.quota.switch": "%1 is out of quota. Continuing with %2.",
+  "notice.quota.attached": "%1 is out of quota. Files were attached, so the conversation stays here.",
+  "notice.quota.limit": "%1 is out of quota.",
+  "notice.quota.both": "Both agents are out of quota.",
+  "notice.quota.both.reset": "Both agents are out of quota. Reset: %1.",
+  "notice.queue.unsent": "Not sent: %1",
+  "notice.model.short": "This model could not finish the task. Choose a stronger one with Ctrl+M and ask again.",
+  "notice.project.opened": "Opened in T3 Code.",
+  "notice.project.failed": "Could not open T3 Code: %1"
 }

@@ -65,6 +65,13 @@ pub fn walk(
         ..State::default()
     });
     let wake = Condvar::new();
+    let earlier = if mode.reuse {
+        crate::Index::open(out, root)
+            .map(|i| crate::search::known(&i))
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     let worker = || loop {
         let job = {
             let mut st = state.lock().unwrap();
@@ -140,6 +147,13 @@ pub fn walk(
                         continue;
                     };
                     (is_dir, 0, 0)
+                } else if let Some(&known) = earlier.get(&path).filter(|(is_dir, _, modified)| {
+                    let kind = entry.file_type();
+                    *modified != 0
+                        && kind != FileType::Unknown
+                        && *is_dir == (kind == FileType::Directory)
+                }) {
+                    known
                 } else {
                     let Ok(st) = fs::statat(
                         handle.as_ref().unwrap(),

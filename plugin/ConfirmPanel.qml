@@ -142,6 +142,10 @@ BorderSurface {
     } else if (event.key === Qt.Key_Up || event.key === Qt.Key_PageUp) {
       Util.clampContentY(detailFlick, detailFlick.contentY - Style.space(event.key === Qt.Key_PageUp ? 120 : 36))
       event.accepted = true
+    } else if (event.text.length > 0 && event.text.charCodeAt(0) >= 32) {
+      // Someone is writing and has not seen the question: no key of a text may answer it.
+      root.restartGuard()
+      event.accepted = true
     }
   }
 
@@ -312,6 +316,8 @@ BorderSurface {
           accent: root.accent
           fontFamily: root.fontFamily
           onClicked: root.submitDecision(false)
+          // The button would take Space as a click before this panel sees it.
+          Keys.forwardTo: [root]
 
           // Themes can make the focus ring faint. Enter answers with this button, so show it clearly.
           Rectangle {
@@ -334,6 +340,7 @@ BorderSurface {
           accent: root.isDanger ? root.urgent : root.accent
           fontFamily: root.fontFamily
           onClicked: root.submitDecision(true)
+          Keys.forwardTo: [root]
 
           // Themes can make the focus ring faint. Enter answers with this button, so show it clearly.
           Rectangle {

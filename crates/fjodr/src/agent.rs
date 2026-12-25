@@ -5,7 +5,7 @@ use crate::{
 use fjodr_proto::{Agent, Event, MAX_LINE, Request};
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -52,11 +52,13 @@ pub fn options(home: &Path, c: &Config) -> fjodr_ai::Options {
     agents.sort_by_key(|(a, _)| Some(*a) != c.agent);
     fjodr_ai::Options {
         agents,
-        claude_model: c.claude_model.clone(),
-        codex_model: c.codex_model.clone(),
+        claude: c.claude.clone(),
+        codex: c.codex.clone(),
         workdir: home.join(".local/state/fjodr/agent"),
         idle_timeout: 900,
         confirm_timeout: 120,
+        project_folder: c.project_folder.clone(),
+        t3: executable(home, "t3"),
     }
 }
 fn process(pid: u32) -> Option<(u32, u64)> {
@@ -94,12 +96,15 @@ impl Peer {
         {
             return true;
         }
-        fs::read_link(format!("/proc/{}/exe", self.0)).is_ok_and(|p| {
-            matches!(
-                p.file_name().and_then(|n| n.to_str()),
-                Some("quickshell" | "qs")
-            )
-        })
+        let exe = format!("/proc/{}/exe", self.0);
+        // Anyone can name a program "quickshell". Only root can have installed this one.
+        fs::metadata(&exe).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+            && fs::read_link(exe).is_ok_and(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("quickshell" | "qs")
+                )
+            })
     }
     fn trusted(&self, agent: Option<u32>) -> bool {
         let (Some(unit), Some(peer)) = (cgroup(std::process::id()), cgroup(self.0)) else {
@@ -146,6 +151,8 @@ impl Backend for fjodr_ai::Conversation {
             Request::AiOpen { agent } => self.open(agent),
             Request::AiSend { text, .. } => self.send(text, paths),
             Request::AiDecide { request, allow } => self.decide(&request, allow),
+            Request::AiChoose { choice } => self.choose(choice),
+            Request::AiProject { request, answer } => self.project(&request, answer),
             Request::AiStop => self.stop(),
             Request::AiNew => self.reset(),
             _ => unreachable!(),
@@ -184,8 +191,9 @@ impl Hub {
         let config = cat.config.read().unwrap().clone();
         if let Some((c, b)) = &*current
             && c.agent == config.agent
-            && c.claude_model == config.claude_model
-            && c.codex_model == config.codex_model
+            && c.claude == config.claude
+            && c.codex == config.codex
+            && c.project_folder == config.project_folder
         {
             return b.clone();
         }
@@ -227,7 +235,14 @@ impl Hub {
         r: Request,
     ) -> Result<(), String> {
         let b = self.backend(cat);
-        if matches!(r, Request::AiDecide { .. } | Request::AiSend { .. }) && !peer.bar() {
+        if matches!(
+            r,
+            Request::AiDecide { .. }
+                | Request::AiSend { .. }
+                | Request::AiChoose { .. }
+                | Request::AiProject { .. }
+        ) && !peer.bar()
+        {
             return Err("untrusted agent peer".into());
         }
         let paths = if let Request::AiSend { context, .. } = &r {
