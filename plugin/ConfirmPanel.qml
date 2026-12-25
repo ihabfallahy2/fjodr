@@ -312,6 +312,14 @@ BorderSurface {
           accent: root.accent
           fontFamily: root.fontFamily
           onClicked: root.submitDecision(false)
+
+          // Themes can make the focus ring faint. Enter answers with this button, so show it clearly.
+          Rectangle {
+            visible: noBtn.activeFocus
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            height: 3
+            color: noBtn.accent
+          }
         }
 
         Button {
@@ -326,6 +334,14 @@ BorderSurface {
           accent: root.isDanger ? root.urgent : root.accent
           fontFamily: root.fontFamily
           onClicked: root.submitDecision(true)
+
+          // Themes can make the focus ring faint. Enter answers with this button, so show it clearly.
+          Rectangle {
+            visible: yesBtn.activeFocus
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            height: 3
+            color: yesBtn.accent
+          }
         }
       }
     }

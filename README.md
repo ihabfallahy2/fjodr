@@ -51,6 +51,21 @@ change asks first and shows exactly what will run. Secret files are not indexed 
 attached. A command you approve runs as you, so read it: fjodr marks the ones that name a
 secret or can destroy data.
 
+## Speed
+
+Measured on a desktop with 8 volumes and 2.2 million files, through the service's socket, while
+the computer was busy with other work:
+
+| Search | Median | 95th percentile |
+|---|---|---|
+| No match | 0.1 ms | 0.4 ms |
+| One word | 0.9 ms | 1.4 ms |
+| Several words | 11 to 16 ms | 17 ms |
+
+The service uses 10 to 40 MB of memory, most of it to notice changes in every folder, and no
+processor time while nothing changes. The first scan took 21 seconds for the system and home
+folders and about 9 minutes for everything, on slow NTFS drives.
+
 ## Uninstall
 
 ```bash
