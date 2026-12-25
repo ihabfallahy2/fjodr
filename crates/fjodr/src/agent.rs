@@ -153,9 +153,14 @@ impl Hub {
         let mut current = self.runtime.lock().unwrap();
         let config = cat.config.read().unwrap().clone();
         if let Some((c, b)) = &*current
-            && c == &config
+            && c.agent == config.agent
+            && c.claude_model == config.claude_model
+            && c.codex_model == config.codex_model
         {
             return b.clone();
+        }
+        if let Some((_, b)) = current.take() {
+            let _ = b.handle(Request::AiNew, vec![]);
         }
         let (tx, rx) = mpsc::channel();
         #[cfg(feature = "agent-runtime")]
@@ -246,6 +251,7 @@ mod tests {
         let b = Fake(Mutex::default());
         assert!(!Peer::new(std::process::id()).trusted(b.pid()));
         assert!(!Peer::new(0).trusted(None));
+        assert!(!Peer::new(std::process::id()).trusted(Some(unsafe { libc::getppid() } as u32)));
         let line = forward(
             &b,
             Event::AiConfirm(fjodr_proto::Confirm {

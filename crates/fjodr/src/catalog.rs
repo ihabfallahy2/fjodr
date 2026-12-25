@@ -29,6 +29,7 @@ pub struct Volume {
     pub due: Option<Instant>,
     pub opening: bool,
     pub busy: bool,
+    pub dirty: bool,
     pub failures: u32,
     pub changes: Vec<Change>,
     pub generation: u64,
@@ -134,7 +135,7 @@ impl Catalog {
         let mut candidates = vec![];
         for key in keys.iter().map(Some).chain((!recent).then_some(None)) {
             let query = match key {
-                Some(Key::Path(p)) => p.file_name().unwrap_or_default().to_string_lossy(),
+                Some(Key::Path(p)) => p.to_string_lossy(),
                 Some(Key::App(id)) => id.as_str().into(),
                 None => q.into(),
             };
@@ -142,7 +143,9 @@ impl Catalog {
             if !matches!(key, Some(Key::App(_))) {
                 for (index, opt, label, generation) in &sources {
                     for hit in index.read().unwrap().search(&query, count) {
-                        if !policy::allowed(opt, &hit.path, hit.is_dir) {
+                        if matches!(key,Some(Key::Path(p)) if *p!=hit.path)
+                            || !policy::allowed(opt, &hit.path, hit.is_dir)
+                        {
                             continue;
                         }
                         let title = hit
@@ -216,6 +219,14 @@ impl Catalog {
                 break;
             }
         }
+        // A mount or exclusion can change while a search is in progress.
+        let volumes = self.volumes.lock().unwrap();
+        candidates.retain(|(_, _, target)| {
+            target
+                .generation
+                .is_none_or(|id| volumes.iter().any(|v| v.generation == id))
+        });
+        drop(volumes);
         if !recent {
             let history = self.history.lock().unwrap();
             for (score, _, t) in &mut candidates {
@@ -250,6 +261,9 @@ impl Catalog {
         Err("invalid or stale path".into())
     }
     pub fn context(&self, last: &Results, ids: Vec<String>) -> Result<Vec<PathBuf>, String> {
+        if ids.len() > 100 {
+            return Err("too many context items".into());
+        }
         ids.into_iter()
             .map(|id| {
                 let t = last.get(&id).ok_or("unknown item")?;

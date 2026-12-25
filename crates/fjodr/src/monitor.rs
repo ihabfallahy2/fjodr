@@ -109,6 +109,7 @@ impl Monitor {
                 due: None,
                 opening: true,
                 busy: false,
+                dirty: false,
                 failures: 0,
                 changes: vec![],
                 generation: self.next,
@@ -127,6 +128,16 @@ impl Monitor {
         v.opening = false;
         match result {
             Ok((mut index, time)) => {
+                // The overlay is in memory. A restart must repair a segment that had edits.
+                let marker = v.segment.with_extension("dirty");
+                if initial && marker.exists() {
+                    v.due = Some(Instant::now());
+                    v.dirty = true
+                }
+                if !initial && v.changes.is_empty() {
+                    let _ = fs::remove_file(marker);
+                    v.dirty = false
+                }
                 for change in v.changes.drain(..) {
                     index.apply(change)
                 }
@@ -238,7 +249,9 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
         if events.reload {
             match Config::load(&cat.home) {
                 Ok(c) if c != *cat.config.read().unwrap() => {
-                    reset = true;
+                    let previous = cat.config.read().unwrap();
+                    reset = c.exclusions != previous.exclusions;
+                    drop(previous);
                     *cat.history.lock().unwrap() = Catalog::history(&cat.home, &c);
                     *cat.config.write().unwrap() = c;
                 }

@@ -24,7 +24,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = env::args_os();
     let _ = args.next();
-    let command = args.next();
+    let command = args.next().unwrap_or_else(|| "--help".into());
     let home = || {
         env::var_os("HOME")
             .map(std::path::PathBuf::from)
@@ -35,11 +35,9 @@ fn run() -> Result<(), String> {
         args.map(|s| s.into_string().map_err(|_| "invalid UTF-8 argument"))
             .collect::<Result<Vec<_>, _>>()
     };
-    match command.as_deref().and_then(|s| s.to_str()) {
+    match command.to_str() {
         Some("--version" | "-V") => println!("fjodr {}", env!("CARGO_PKG_VERSION")),
-        Some("--help" | "-h") | None
-            if command.is_none() || command.as_ref().unwrap().to_str().is_some() =>
-        {
+        Some("--help" | "-h") => {
             println!(
                 "fjodr {}\nUsage: fjodr COMMAND\n  service\n  find [words...] [--limit 1..100] [--json]\n  status\n  rescan [root]\n  shortcut [args...]\n  doctor\n  scan ROOT SEGMENT  (internal)",
                 env!("CARGO_PKG_VERSION")
@@ -57,7 +55,14 @@ fn run() -> Result<(), String> {
             if args.next().is_some() {
                 return Err("unexpected scan argument".into());
             }
-            let home = env::var_os("HOME").ok_or("HOME is not set")?;
+            let home = home()?;
+            if !Path::new(&root).is_absolute()
+                || Path::new(&root)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err("scan requires an absolute root with no parent components".into());
+            }
             let options = policy::scan_options(
                 Path::new(&home),
                 Path::new(&root),

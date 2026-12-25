@@ -43,6 +43,28 @@ const EXCLUDED_NAMES: &[&str] = &[
     ".copilot",
     ".cursor",
     ".windsurf",
+    ".thunderbird",
+    ".tor-browser",
+    "google-chrome",
+    "google-chrome-beta",
+    "chromium",
+    "BraveSoftware",
+    "microsoft-edge",
+    "1Password",
+    "Bitwarden",
+    "org.mozilla.firefox",
+    "com.google.Chrome",
+    "com.brave.Browser",
+    "org.chromium.Chromium",
+    ".claude.json",
+    ".opencode",
+    ".aider",
+    ".vault",
+    ".sops",
+    ".secrets",
+    ".auth",
+    ".keychain",
+    ".ssh-agent",
 ];
 
 const EXCLUDED_HOME_PATHS: &[&str] = &[
@@ -50,7 +72,12 @@ const EXCLUDED_HOME_PATHS: &[&str] = &[
     ".config/chromium",
     ".config/BraveSoftware",
     ".config/microsoft-edge",
-    ".config/BraveSoftware/Brave-Browser",
+    ".config/Code/User/globalStorage",
+    ".local/share/opencode",
+    ".config/opencode",
+    ".config/amp",
+    ".local/share/amp",
+    ".config/age",
     ".local/share/keyrings",
     ".local/share/flatpak/app/org.mozilla.firefox",
     ".local/share/Trash",
@@ -62,7 +89,6 @@ const EXCLUDED_HOME_PATHS: &[&str] = &[
     ".config/op",
     ".config/vivaldi",
     ".config/opera",
-    ".config/BraveSoftware",
     ".config/1Password",
     ".config/Bitwarden",
 ];
@@ -138,6 +164,15 @@ pub fn secret_file(path: &Path) -> bool {
             "secrets.",
             "token.",
             "tokens.",
+            "auth.json",
+            "secret.yaml",
+            "secret.toml",
+            "id_ecdsa.",
+            "id_dsa.",
+            "client_secret",
+            "service-account.",
+            "application_default_credentials.",
+            "private_key.",
             "id_rsa.",
             "id_ed25519.",
         ]
@@ -146,6 +181,15 @@ pub fn secret_file(path: &Path) -> bool {
         || matches!(
             name.as_str(),
             ".git-credentials"
+                | ".dockercfg"
+                | ".bash_history"
+                | ".zsh_history"
+                | ".python_history"
+                | "access_token"
+                | "refresh_token"
+                | ".credentials"
+                | "kubeconfig"
+                | "private_key"
                 | ".envrc"
                 | ".authinfo"
                 | "tokens"

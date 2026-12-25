@@ -173,6 +173,9 @@ fn lifecycle() {
     fs::rename(root.join("banana"), root.join("cherry")).unwrap();
     c.wait("banana", 0);
     c.wait("cherry", 1);
+    t.stop();
+    let mut c = t.start();
+    c.wait("cherry", 1);
     fs::remove_file(root.join("cherry")).unwrap();
     c.wait("cherry", 0);
     t.config("exclusions=['target']");
@@ -189,7 +192,10 @@ fn lifecycle() {
     c.wait("apple", 1);
     t.stop();
     for entry in fs::read_dir(t.home.join(".cache/fjodr")).unwrap() {
-        fs::write(entry.unwrap().path(), b"corrupt").unwrap()
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|s| s == "seg") {
+            fs::write(p, b"corrupt").unwrap()
+        }
     }
     let mut c = t.start();
     c.wait("sample", 2);
@@ -222,7 +228,11 @@ fn hostile_and_slow_clients() {
     assert_eq!(c.ask(act)["error"], "unknown item");
     let mut huge = t.connect();
     huge.send(&vec![b'a'; fjodr_proto::MAX_LINE + 1]);
-    assert!(matches!(huge.0.read(&mut [0]), Ok(0) | Err(_)));
+    match huge.0.read(&mut [0]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("oversized client still connected: {other:?}"),
+    }
     let mut slow = t.connect();
     slow.send(b"{\"op\":\"status\"}\n".repeat(800).as_slice());
     c.wait("orange", 1);
@@ -241,6 +251,9 @@ fn mount_returns() {
     c.wait("plum", 1);
     fs::write(&file, "").unwrap();
     c.wait("plum", 0);
+    fs::File::create(t.home.join("tree/peach")).unwrap();
     fs::write(&file, row).unwrap();
     c.wait("plum", 1);
+    c.wait("peach", 1);
+    assert_eq!(c.query("peach")["items"][0]["drive"], "tree");
 }

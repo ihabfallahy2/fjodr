@@ -145,7 +145,7 @@ impl Service {
             }
             let _ = output.shutdown(std::net::Shutdown::Both);
         })?;
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::with_capacity(MAX_LINE + 1, stream);
         let mut line = vec![];
         let mut pending = None;
         let mut last = Results::new();
@@ -172,7 +172,14 @@ impl Service {
                     last.clear();
                     send(&tx, error("query too long"))?
                 } else {
-                    send(&tx, self.cat.query(id, &q, limit, &mut last))?
+                    let results = self.cat.query(id, &q, limit, &mut last);
+                    if let Some(bytes) = agent::encode(&results) {
+                        tx.try_send(bytes)
+                            .map_err(|_| io::Error::other("client too slow"))?;
+                    } else {
+                        last.clear();
+                        send(&tx, error("results exceed line limit"))?;
+                    }
                 }
             }
             match request {
@@ -228,6 +235,8 @@ pub fn run(home: PathBuf) -> io::Result<()> {
     unsafe {
         libc::umask(0o077);
     }
+    // A caller may have launched the service from a removable drive.
+    env::set_current_dir("/")?;
     let (listener, _lock) = bind()?;
     let c = Config::load(&home)?;
     for p in [

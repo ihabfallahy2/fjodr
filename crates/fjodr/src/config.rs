@@ -12,6 +12,7 @@ pub struct Config {
     pub roots: Vec<PathBuf>,
     #[serde(alias = "exclude")]
     pub exclusions: Vec<PathBuf>,
+    #[serde(alias = "network_drives")]
     pub network: bool,
     pub watch_budget: Option<usize>,
     pub agent: Option<Agent>,
@@ -33,6 +34,24 @@ impl Config {
         };
         let mut config: Self =
             toml::from_str(&text).map_err(|_| io::Error::other("invalid config.toml"))?;
+        if let Some(toml::Value::Table(mut models)) = config.unknown.remove("models") {
+            for (name, dest) in [
+                ("claude", &mut config.claude_model),
+                ("codex", &mut config.codex_model),
+            ] {
+                if let Some(model) = models.remove(name) {
+                    *dest = Some(
+                        model
+                            .as_str()
+                            .ok_or_else(|| io::Error::other("expected a model name"))?
+                            .to_owned(),
+                    );
+                }
+            }
+            for key in models.keys() {
+                eprintln!("unknown model key {key:?}")
+            }
+        }
         for key in config.unknown.keys() {
             eprintln!("unknown config key {key:?}")
         }

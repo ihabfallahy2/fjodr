@@ -194,6 +194,8 @@ impl Watch {
                     != 0
                 {
                     out.rebuild = true;
+                    out.reload |= self.control.contains(dir);
+                    out.apps |= self.apps.contains(dir);
                     continue;
                 }
                 let name = OsStr::from_bytes(raw.split(|b| *b == 0).next().unwrap());
@@ -201,7 +203,8 @@ impl Watch {
                 if self.apps.contains(dir) {
                     out.apps = true
                 }
-                if self.control.contains(dir)
+                if (e.mask & libc::IN_CREATE == 0 || e.mask & libc::IN_ISDIR != 0)
+                    && self.control.contains(dir)
                     && (path == drives::source() || config::file(&cat.home).starts_with(&path))
                 {
                     out.reload = true;
@@ -235,6 +238,10 @@ impl Watch {
             };
             let mut vs = cat.volumes.lock().unwrap();
             if let Some(v) = owner(&mut vs, &path) {
+                if !v.dirty {
+                    v.dirty = fs::File::create_new(v.segment.with_extension("dirty")).is_ok()
+                        || v.segment.with_extension("dirty").exists();
+                }
                 if v.busy || v.opening {
                     if v.changes.len() < 4096 {
                         v.changes.push(change.clone())
@@ -247,11 +254,11 @@ impl Watch {
                     if index.pending() < 8192 {
                         index.apply(change)
                     }
-                    if index.pending() >= 4096 && !v.busy {
+                    if index.pending() >= 4096 && !v.busy && v.failures == 0 {
                         v.due = Some(Instant::now())
                     }
                 }
-                if dir && mask & (libc::IN_MOVED_TO | libc::IN_CREATE) != 0 {
+                if dir && v.failures == 0 && mask & (libc::IN_MOVED_TO | libc::IN_CREATE) != 0 {
                     v.due = Some(Instant::now())
                 }
             }

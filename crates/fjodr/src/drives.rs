@@ -5,7 +5,7 @@ use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,7 +25,11 @@ fn path(raw: &[u8]) -> PathBuf {
     let mut bytes = vec![];
     let mut s = raw;
     while !s.is_empty() {
-        if s[0] == b'\\' && s.len() >= 4 && s[1..4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+        if s[0] == b'\\'
+            && s.len() >= 4
+            && s[1] <= b'3'
+            && s[1..4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
             bytes.push((s[1] - 48) * 64 + (s[2] - 48) * 8 + s[3] - 48);
             s = &s[4..]
         } else {
@@ -48,8 +52,13 @@ pub fn list(c: &Config) -> io::Result<Vec<Mount>> {
         return Ok(c
             .roots
             .iter()
-            .filter(|p| seen.insert(*p) && p.is_dir())
-            .map(|p| mount(p.clone(), hash(p), String::new()))
+            .filter_map(|p| {
+                let m = p.symlink_metadata().ok()?;
+                if !m.is_dir() || !seen.insert((m.dev(), m.ino())) {
+                    return None;
+                }
+                Some(mount(p.clone(), hash((p, m.dev(), m.ino())), String::new()))
+            })
             .collect());
     }
     let mut uuid = HashMap::new();
@@ -62,7 +71,18 @@ pub fn list(c: &Config) -> io::Result<Vec<Mount>> {
             uuid.insert(dev, entry.file_name());
         }
     }
-    Ok(parse(&fs::read(source())?, c.network, &uuid))
+    let mounts = parse(&fs::read(source())?, c.network, &uuid);
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FJODR_TEST_MOUNTINFO").is_some() {
+        return Ok(mounts
+            .into_iter()
+            .map(|m| Mount {
+                external: true,
+                ..m
+            })
+            .collect());
+    }
+    Ok(mounts)
 }
 fn mount(root: PathBuf, id: String, instance: String) -> Mount {
     let external = ["/run/media", "/media", "/mnt"]
