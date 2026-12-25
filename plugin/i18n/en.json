@@ -8,7 +8,7 @@
 
   "search.placeholder": "Search files, apps, or ask AI…",
   "search.noResults": "No matching files or apps for \"%1\"",
-  "search.empty": "Start typing to search, or ask the AI",
+  "search.empty": "Start typing to search, or press Tab to ask AI",
   "search.indexing": "Indexing drives…",
   "search.askRow": "Ask %1: %2",
   "search.askGeneric": "AI",
@@ -40,14 +40,30 @@
   "step.status.denied": "denied",
 
   "confirm.title": "Confirm %1",
-  "confirm.danger": "DANGER",
+  "confirm.danger": "Danger",
+  "confirm.cannotShow": "Details cannot be shown safely (missing or too large). Only No is available.",
   "confirm.reasonLabel": "Agent's reason:",
+  "confirm.reasonTruncated": " (truncated)",
   "confirm.scrollHint": "Scroll to the end of the details to enable Yes",
+  "confirm.noticeBanner": "Confirmation waiting (%1) — press Tab to review",
   "confirm.no": "No",
   "confirm.yes": "Yes",
 
-  "hints.search": "Enter open · Ctrl+Enter reveal · Ctrl+C copy path · Ctrl+Shift+C copy file · Ctrl+T terminal · Tab ask AI · Esc close",
-  "hints.searchWithSelection": "Enter open · Ctrl+Enter reveal · Ctrl+Shift+C copy file · Ctrl+T terminal · Tab ask AI · Esc close",
-  "hints.ai": "Enter send · Shift+Enter new line · Ctrl+Tab switch agent · Ctrl+. stop · Ctrl+L new · Esc search",
-  "hints.confirm": "Left/Right or Tab choose · Enter confirm · Esc deny"
+  "date.today": "today",
+  "date.yesterday": "yesterday",
+  "date.days": "%1 days",
+
+  "hint.enterOpen": "↵ Open",
+  "hint.enterAsk": "↵ Ask AI",
+  "hint.ctrlEnterReveal": "Ctrl+↵ Reveal",
+  "hint.ctrlCCopyPath": "Ctrl+C Path",
+  "hint.ctrlShiftCCopyFile": "Ctrl+Shift+C File",
+  "hint.ctrlTTerminal": "Ctrl+T Terminal",
+  "hint.tabAsk": "Tab Ask",
+  "hint.tabAskAi": "Tab Ask AI",
+  "hint.escClose": "Esc Close",
+  "hint.escClear": "Esc Clear",
+
+  "hints.ai": "↵ Send · Ctrl+. Stop · Ctrl+L New · Esc Search",
+  "hints.confirm": "←/→ Choose · ↵ Confirm · Esc Deny"
 }

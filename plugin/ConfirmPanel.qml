@@ -12,16 +12,19 @@ BorderSurface {
   property color foreground: Commons.Color.menu.text
   property color accent: Commons.Color.accent
   property color urgent: Commons.Color.urgent
+  property color secondaryText: Util.mix(Commons.Color.menu.background, foreground, 0.76)
   property string fontFamily: Style.font.menuFamily
 
   property bool guardActive: true
   property bool scrolledToEnd: false
   property int focusedButton: 0 // 0 = No, 1 = Yes
+  property string answeredRequestId: ""
 
   signal decided(string requestId, bool allow)
 
   readonly property bool isDanger: !!(confirmData && confirmData.danger)
-  readonly property bool yesEnabled: !guardActive && scrolledToEnd
+  readonly property bool unshowable: !!(confirmData && confirmData.detailUnshowable)
+  readonly property bool yesEnabled: !guardActive && scrolledToEnd && !unshowable
 
   color: Util.alpha(isDanger ? urgent : foreground, 0.06)
   borderSpec: Border.localOrSurfaceSpec(
@@ -36,11 +39,19 @@ BorderSurface {
 
   implicitHeight: contentCol.implicitHeight + contentTopInset + contentBottomInset
 
-  function resetForConfirm() {
+  function restartGuard() {
     guardActive = true
-    scrolledToEnd = false
     focusedButton = 0
     guardTimer.restart()
+    Qt.callLater(function() {
+      noBtn.forceActiveFocus()
+    })
+  }
+
+  function resetForConfirm() {
+    answeredRequestId = ""
+    scrolledToEnd = false
+    restartGuard()
     Qt.callLater(function() {
       detailFlick.contentY = 0
       checkScrolledToEnd()
@@ -50,6 +61,7 @@ BorderSurface {
 
   function checkScrolledToEnd() {
     if (scrolledToEnd) return
+    if (unshowable) return
     if (detailFlick.contentHeight <= detailFlick.height + 2) {
       scrolledToEnd = true
       return
@@ -59,8 +71,20 @@ BorderSurface {
     }
   }
 
+  function submitDecision(allow) {
+    if (!confirmData || guardActive) return
+    if (answeredRequestId === confirmData.request) return
+    if (allow && !yesEnabled) return
+    answeredRequestId = confirmData.request
+    decided(confirmData.request, allow)
+  }
+
   onConfirmDataChanged: {
     if (confirmData) resetForConfirm()
+  }
+
+  onVisibleChanged: {
+    if (visible && confirmData) restartGuard()
   }
 
   Timer {
@@ -74,7 +98,6 @@ BorderSurface {
   Keys.onPressed: function(event) {
     if (!root.confirmData) return
     if (root.guardActive) {
-      // Ignore input during the first 500 ms so typing never approves by accident
       event.accepted = true
       return
     }
@@ -91,11 +114,19 @@ BorderSurface {
       }
       event.accepted = true
     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+      if (event.isAutoRepeat) {
+        event.accepted = true
+        return
+      }
       var allow = root.focusedButton === 1 && root.yesEnabled
-      root.decided(root.confirmData.request, allow)
+      root.submitDecision(allow)
       event.accepted = true
     } else if (event.key === Qt.Key_Escape) {
-      root.decided(root.confirmData.request, false)
+      if (event.isAutoRepeat) {
+        event.accepted = true
+        return
+      }
+      root.submitDecision(false)
       event.accepted = true
     } else if (event.key === Qt.Key_Down || event.key === Qt.Key_PageDown) {
       Util.clampContentY(detailFlick, detailFlick.contentY + Style.space(event.key === Qt.Key_PageDown ? 120 : 36))
@@ -146,7 +177,7 @@ BorderSurface {
           id: dangerText
           anchors.centerIn: parent
           textFormat: Text.PlainText
-          text: root.strings ? root.strings.t("confirm.danger") : "DANGER"
+          text: root.strings ? root.strings.t("confirm.danger") : "Danger"
           color: root.urgent
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
@@ -157,9 +188,9 @@ BorderSurface {
 
     Rectangle {
       width: parent.width
-      height: Math.min(Style.space(140), Math.max(Style.space(44), detailText.implicitHeight + Style.spacing.sm * 2))
+      height: Math.min(Style.space(150), Math.max(Style.space(44), detailText.implicitHeight + Style.spacing.sm * 2))
       color: Util.alpha(Commons.Color.background, 0.55)
-      border.color: Util.alpha(root.foreground, 0.2)
+      border.color: Util.alpha(root.foreground, 0.25)
       border.width: 1
       radius: Math.min(Style.cornerRadius, Style.space(4))
 
@@ -193,8 +224,12 @@ BorderSurface {
           id: detailText
           width: detailFlick.width
           textFormat: Text.PlainText
-          text: root.confirmData ? root.confirmData.detail : ""
-          color: root.foreground
+          text: {
+            if (!root.confirmData) return ""
+            if (root.unshowable) return root.strings ? root.strings.t("confirm.cannotShow") : "Cannot be shown"
+            return root.confirmData.detail
+          }
+          color: root.unshowable ? root.urgent : root.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WrapAnywhere
@@ -203,7 +238,7 @@ BorderSurface {
     }
 
     Row {
-      visible: !!(root.confirmData && root.confirmData.reason)
+      visible: !!(root.confirmData && (root.confirmData.reason || root.confirmData.reasonTruncated))
       width: parent.width
       spacing: Style.spacing.xs
 
@@ -211,8 +246,7 @@ BorderSurface {
         id: reasonPrefix
         textFormat: Text.PlainText
         text: root.strings ? root.strings.t("confirm.reasonLabel") : ""
-        color: root.foreground
-        opacity: 0.7
+        color: root.secondaryText
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
         font.bold: true
@@ -221,9 +255,15 @@ BorderSurface {
       Text {
         width: parent.width - reasonPrefix.implicitWidth - Style.spacing.xs
         textFormat: Text.PlainText
-        text: root.confirmData ? root.confirmData.reason : ""
+        text: {
+          if (!root.confirmData) return ""
+          var r = root.confirmData.reason || ""
+          if (root.confirmData.reasonTruncated && root.strings) {
+            r += root.strings.t("confirm.reasonTruncated")
+          }
+          return r
+        }
         color: root.foreground
-        opacity: 0.9
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
         wrapMode: Text.Wrap
@@ -235,12 +275,11 @@ BorderSurface {
       spacing: Style.spacing.sm
 
       Text {
-        visible: !root.scrolledToEnd
+        visible: !root.scrolledToEnd && !root.unshowable
         width: parent.width - buttonsRow.implicitWidth - Style.spacing.sm
         textFormat: Text.PlainText
         text: root.strings ? root.strings.t("confirm.scrollHint") : ""
-        color: root.foreground
-        opacity: 0.65
+        color: root.secondaryText
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         elide: Text.ElideRight
@@ -248,7 +287,7 @@ BorderSurface {
       }
 
       Item {
-        visible: root.scrolledToEnd
+        visible: root.scrolledToEnd || root.unshowable
         width: Math.max(0, parent.width - buttonsRow.implicitWidth - Style.spacing.sm)
         height: 1
       }
@@ -265,15 +304,12 @@ BorderSurface {
           foreground: root.foreground
           accent: root.accent
           fontFamily: root.fontFamily
-          onClicked: {
-            if (!root.guardActive && root.confirmData) {
-              root.decided(root.confirmData.request, false)
-            }
-          }
+          onClicked: root.submitDecision(false)
         }
 
         Button {
           id: yesBtn
+          visible: !root.unshowable
           focusable: root.yesEnabled
           bordered: true
           enabled: root.yesEnabled
@@ -282,11 +318,7 @@ BorderSurface {
           foreground: root.isDanger ? root.urgent : root.foreground
           accent: root.isDanger ? root.urgent : root.accent
           fontFamily: root.fontFamily
-          onClicked: {
-            if (root.yesEnabled && root.confirmData) {
-              root.decided(root.confirmData.request, true)
-            }
-          }
+          onClicked: root.submitDecision(true)
         }
       }
     }

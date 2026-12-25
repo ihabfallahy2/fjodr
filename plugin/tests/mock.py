@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 
+NOW_TS = int(time.time())
+
 INVENTED_ITEMS = [
     {
         "id": "1.1",
@@ -18,7 +20,7 @@ INVENTED_ITEMS = [
         "matches": [[0, 9]],
         "actions": ["open", "reveal", "copy-path", "copy-file", "terminal"],
         "size": 4820,
-        "modified": 1766500000,
+        "modified": NOW_TS - 3600,
     },
     {
         "id": "1.2",
@@ -27,7 +29,7 @@ INVENTED_ITEMS = [
         "subtitle": "~/Projects/games/meadow-sprites/assets/tiles",
         "matches": [[0, 6]],
         "actions": ["open", "reveal", "copy-path", "terminal"],
-        "modified": 1766400000,
+        "modified": NOW_TS - 86400,
     },
     {
         "id": "1.3",
@@ -37,7 +39,7 @@ INVENTED_ITEMS = [
         "matches": [[7, 6]],
         "actions": ["open", "reveal", "copy-path", "copy-file"],
         "size": 184320,
-        "modified": 1766300000,
+        "modified": NOW_TS - 3 * 86400,
         "drive": "Archive",
     },
     {
@@ -50,13 +52,42 @@ INVENTED_ITEMS = [
         "actions": ["open"],
     },
     {
+        "id": "1.5",
+        "kind": "file",
+        "title": "budget-2026.csv",
+        "subtitle": "~/Documents/Finance/Annual/Sheets",
+        "matches": [[0, 6]],
+        "actions": ["open", "reveal", "copy-path", "copy-file"],
+        "modified": NOW_TS - 14 * 86400,
+        "drive": "Backup",
+    },
+    {
+        "id": "1.6",
+        "kind": "file",
+        "title": "atlas-builder.rs",
+        "subtitle": "~/Projects/games/meadow-sprites/src",
+        "matches": [[0, 5]],
+        "actions": ["open", "reveal", "copy-path", "terminal"],
+        "modified": NOW_TS - 2 * 86400,
+    },
+    {
+        "id": "1.7",
+        "kind": "file",
+        "title": "field-recording.ogg",
+        "subtitle": "~/Music/Samples/Nature",
+        "matches": [[0, 5]],
+        "actions": ["open", "reveal", "copy-path"],
+        "modified": NOW_TS - 30 * 86400,
+        "drive": "Studio",
+    },
+    {
         "id": "err",
         "kind": "file",
         "title": "locked-draft.txt",
         "subtitle": "~/Documents/Archive",
         "matches": [[0, 6]],
         "actions": ["open", "reveal", "copy-path"],
-        "modified": 1766100000,
+        "modified": NOW_TS - 5 * 86400,
     },
 ]
 
@@ -132,6 +163,8 @@ def handle_client(conn):
                         items = []
                     elif ql == "hostile":
                         items = HOSTILE_ITEMS
+                    elif ql == "longlist":
+                        items = INVENTED_ITEMS
                     elif ql == "":
                         items = INVENTED_ITEMS[:4]
                     else:
@@ -250,6 +283,27 @@ def handle_client(conn):
                                 "danger": True,
                             },
                         )
+                    elif "stream20k" in text.lower():
+                        # Send a 200-entry snapshot followed by a 20 KB streamed answer
+                        entries = []
+                        for i in range(100):
+                            entries.append({"type": "user", "text": f"Question {i + 1}"})
+                            entries.append({"type": "assistant", "text": f"Answer {i + 1} summary."})
+                        send_event(
+                            conn,
+                            lock,
+                            {
+                                "ev": "ai.snapshot",
+                                "agent": current_agent,
+                                "state": "working",
+                                "entries": entries,
+                                "pending": [],
+                            },
+                        )
+                        chunk = "Streamed line of invented notes for throughput testing.\n"
+                        for _ in range(380):
+                            send_event(conn, lock, {"ev": "ai.text", "delta": chunk})
+                        send_event(conn, lock, {"ev": "ai.done", "stopped": False})
                     else:
                         chunks = [
                             "Found **3 matching files** in `meadow-sprites`:\n\n",

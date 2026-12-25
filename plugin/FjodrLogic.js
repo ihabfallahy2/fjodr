@@ -5,6 +5,7 @@ var MAX_LINE_BYTES = 256 * 1024
 var MAX_TITLE_LEN = 512
 var MAX_SUBTITLE_LEN = 1024
 var MAX_DETAIL_LEN = 64 * 1024
+var MAX_REASON_LEN = 1024
 var MAX_MARKDOWN_LEN = 128 * 1024
 var MAX_ITEMS = 50
 var MAX_ENTRIES = 200
@@ -52,6 +53,14 @@ function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v)
 }
 
+function escapeControlCharsVisibly(val) {
+  if (typeof val !== "string") return ""
+  return val.replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, function(ch) {
+    var hex = ch.charCodeAt(0).toString(16).toUpperCase()
+    while (hex.length < 4) hex = "0" + hex
+    return "\\u{" + hex + "}"
+  })
+}
 function sanitizePlainText(val, maxLen) {
   if (typeof val !== "string" && typeof val !== "number") return ""
   var s = String(val)
@@ -144,14 +153,33 @@ function validateConfirm(raw) {
   if (!isPlainObject(raw)) return null
   var request = sanitizePlainText(raw.request, 128)
   if (!request) return null
-  var reason = (typeof raw.reason === "string" && raw.reason.length > 0)
-    ? sanitizePlainText(raw.reason, MAX_SUBTITLE_LEN)
-    : ""
+
+  var detailUnshowable = typeof raw.detail !== "string" || raw.detail.length > MAX_DETAIL_LEN
+  var detail = detailUnshowable ? "" : escapeControlCharsVisibly(raw.detail)
+
+  var reason = ""
+  var reasonTruncated = false
+  if (raw.reason !== null && raw.reason !== undefined && raw.reason !== "") {
+    if (typeof raw.reason !== "string") {
+      reasonTruncated = true
+    } else {
+      var escapedReason = escapeControlCharsVisibly(raw.reason)
+      if (escapedReason.length > MAX_REASON_LEN) {
+        reason = escapedReason.slice(0, MAX_REASON_LEN)
+        reasonTruncated = true
+      } else {
+        reason = escapedReason
+      }
+    }
+  }
+
   return {
     request: request,
     kind: typeof raw.kind === "string" && VALID_STEP_KINDS[raw.kind] ? raw.kind : "other",
-    detail: sanitizePlainText(raw.detail, MAX_DETAIL_LEN),
+    detail: detail,
+    detailUnshowable: detailUnshowable,
     reason: reason,
+    reasonTruncated: reasonTruncated,
     danger: raw.danger === true
   }
 }
@@ -499,6 +527,20 @@ function glyphForItem(kind, title) {
   return "\u{F0214}"
 }
 
+function relativeDateInfo(unixSeconds, nowMs) {
+  if (unixSeconds === null || unixSeconds === undefined) return { kind: "none", days: 0 }
+  var d = new Date(Number(unixSeconds) * 1000)
+  if (isNaN(d.getTime())) return { kind: "none", days: 0 }
+  var now = new Date(nowMs !== undefined ? nowMs : Date.now())
+  var dayTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate())
+  var dayNow = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  var days = Math.round((dayNow.getTime() - dayTarget.getTime()) / 86400000)
+  if (days === 0) return { kind: "today", days: 0 }
+  if (days === 1) return { kind: "yesterday", days: 1 }
+  if (days >= 2 && days <= 7) return { kind: "days", days: days }
+  return { kind: "absolute", days: days }
+}
+
 function nextBackoffMs(attempt) {
   var n = Math.max(0, Math.floor(Number(attempt) || 0))
   var ms = 300 * Math.pow(2, Math.min(n, 6))
@@ -508,7 +550,10 @@ function nextBackoffMs(attempt) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     PROTO_VERSION: PROTO_VERSION,
+    MAX_DETAIL_LEN: MAX_DETAIL_LEN,
+    MAX_REASON_LEN: MAX_REASON_LEN,
     sanitizePlainText: sanitizePlainText,
+    escapeControlCharsVisibly: escapeControlCharsVisibly,
     parseServerEvent: parseServerEvent,
     escapeHtml: escapeHtml,
     splitMatchRuns: splitMatchRuns,
@@ -516,6 +561,7 @@ if (typeof module !== "undefined" && module.exports) {
     isSafeExternalUrl: isSafeExternalUrl,
     sanitizeMarkdown: sanitizeMarkdown,
     glyphForItem: glyphForItem,
+    relativeDateInfo: relativeDateInfo,
     nextBackoffMs: nextBackoffMs
   }
 }

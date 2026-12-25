@@ -9,15 +9,17 @@ Item {
   id: root
 
   property var strings: null
-  property var entries: []
+  property var entriesModel: null
   property string aiState: "idle"
   property string aiError: ""
   property string currentAgent: ""
   property var agents: []
   property var attachedFile: null
+  property bool hasConfirmation: false
   property color foreground: Commons.Color.menu.text
   property color accent: Commons.Color.accent
   property color urgent: Commons.Color.urgent
+  property color secondaryText: Util.mix(Commons.Color.menu.background, foreground, 0.76)
   property string fontFamily: Style.font.menuFamily
 
   property bool followEnd: true
@@ -35,7 +37,7 @@ Item {
   implicitHeight: layoutCol.implicitHeight
 
   function focusInput() {
-    aiInput.forceActiveFocus()
+    if (!hasConfirmation) aiInput.forceActiveFocus()
   }
 
   function setDraftText(text) {
@@ -47,18 +49,16 @@ Item {
     if (!followEnd) return
     Qt.callLater(function() {
       if (root.followEnd) {
-        Util.clampContentY(transcriptFlick, transcriptFlick.contentHeight - transcriptFlick.height)
+        Util.clampContentY(transcriptList, transcriptList.contentHeight - transcriptList.height)
       }
     })
   }
-
-  onEntriesChanged: scrollToEndIfFollowing()
 
   Column {
     id: layoutCol
     anchors.left: parent.left
     anchors.right: parent.right
-    spacing: Style.spacing.sm
+    spacing: Style.spacing.md
 
     // Quiet status / agent header
     Row {
@@ -66,8 +66,8 @@ Item {
       spacing: Style.spacing.sm
 
       Feather {
-        width: Style.space(16)
-        height: Style.space(16)
+        width: Style.space(18)
+        height: Style.space(18)
         color: root.foreground
         accentColor: root.accent
         anchors.verticalCenter: parent.verticalCenter
@@ -104,78 +104,78 @@ Item {
         }
         color: (root.aiError || root.aiState === "failed" || (root.agents.length === 0 && !root.currentAgent))
           ? root.urgent
-          : root.foreground
-        opacity: (root.aiError || root.aiState === "failed") ? 1.0 : 0.65
+          : root.secondaryText
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         elide: Text.ElideRight
-        width: Math.max(0, parent.width - (agentBtn.visible ? agentBtn.implicitWidth : 0) - Style.space(24))
+        width: Math.max(0, parent.width - (agentBtn.visible ? agentBtn.implicitWidth : 0) - Style.space(26))
         anchors.verticalCenter: parent.verticalCenter
       }
     }
 
-    // Transcript
+    // Hairline below header
     Rectangle {
-      visible: root.entries.length > 0
+      visible: root.entriesModel && root.entriesModel.count > 0
       width: parent.width
-      height: Math.min(root.maxTranscriptHeight, Math.max(Style.space(48), transcriptCol.implicitHeight + Style.spacing.md * 2))
-      color: Util.alpha(root.foreground, 0.03)
-      border.color: Util.alpha(root.foreground, 0.14)
-      border.width: 1
-      radius: Style.cornerRadius
+      height: 1
+      color: Util.alpha(root.foreground, 0.12)
+    }
 
-      Flickable {
-        id: transcriptFlick
-        anchors.fill: parent
-        anchors.margins: Style.spacing.md
-        clip: true
-        contentWidth: width
-        contentHeight: transcriptCol.implicitHeight
-        boundsBehavior: Flickable.StopAtBounds
-        Accessible.role: Accessible.Pane
-        Accessible.name: root.strings ? root.strings.t("a11y.aiTranscript") : "AI conversation"
+    // Transcript (no outer box/border/fill)
+    ListView {
+      id: transcriptList
+      visible: root.entriesModel && root.entriesModel.count > 0
+      width: parent.width
+      height: Math.min(root.maxTranscriptHeight, Math.max(Style.space(48), contentHeight))
+      model: root.entriesModel
+      reuseItems: true
+      clip: true
+      spacing: Style.spacing.md
+      boundsBehavior: Flickable.StopAtBounds
+      Accessible.role: Accessible.List
+      Accessible.name: root.strings ? root.strings.t("a11y.aiTranscript") : "AI conversation"
 
-        onContentYChanged: {
-          if (contentHeight <= height) {
-            root.followEnd = true
-          } else {
-            root.followEnd = (contentY + height >= contentHeight - 8)
-          }
+      onContentHeightChanged: root.scrollToEndIfFollowing()
+      onCountChanged: root.scrollToEndIfFollowing()
+      onMovementEnded: {
+        root.followEnd = contentHeight <= height || (contentY + height >= contentHeight - 8)
+      }
+
+      WheelHandler {
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        target: null
+        onWheel: function(event) {
+          Util.wheelScroll(transcriptList, event, Style.space(42))
+          root.followEnd = transcriptList.contentHeight <= transcriptList.height
+            || (transcriptList.contentY + transcriptList.height >= transcriptList.contentHeight - 8)
         }
+      }
 
-        WheelHandler {
-          acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-          target: null
-          onWheel: function(event) {
-            Util.wheelScroll(transcriptFlick, event, Style.space(42))
-          }
-        }
+      ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+      delegate: Item {
+        id: entryDelegate
+        required property int index
+        required property string entryType
+        required property string stepId
+        required property string kind
+        required property string detail
+        required property string status
+        required property string text
 
-        Column {
-          id: transcriptCol
-          width: transcriptFlick.width
-          spacing: Style.spacing.sm
+        width: transcriptList.width
+        implicitHeight: entryLoader.implicitHeight
 
-          Repeater {
-            model: root.entries
-
-            delegate: Item {
-              required property var modelData
-              width: transcriptCol.width
-              implicitHeight: entryLoader.implicitHeight
-
-              Loader {
-                id: entryLoader
-                width: parent.width
-                sourceComponent: modelData.type === "user" ? userComp
-                  : modelData.type === "step" ? stepComp
-                  : assistantComp
-                property var entryData: modelData
-              }
-            }
-          }
+        Loader {
+          id: entryLoader
+          width: parent.width
+          sourceComponent: entryDelegate.entryType === "user" ? userComp
+            : entryDelegate.entryType === "step" ? stepComp
+            : assistantComp
+          property string itemKind: entryDelegate.kind
+          property string itemDetail: entryDelegate.detail
+          property string itemStatus: entryDelegate.status
+          property string itemText: entryDelegate.text
         }
       }
     }
@@ -194,7 +194,7 @@ Item {
 
     // Removable attached context file chip
     Rectangle {
-      visible: root.attachedFile !== null
+      visible: !root.hasConfirmation && root.attachedFile !== null
       width: Math.min(parent.width, chipRow.implicitWidth + Style.spacing.md * 2)
       height: chipRow.implicitHeight + Style.spacing.xs * 2
       color: Util.alpha(root.accent, 0.14)
@@ -239,8 +239,9 @@ Item {
       }
     }
 
-    // Multi-line AI composer
+    // Multi-line AI composer (hidden while a confirmation is shown)
     BorderSurface {
+      visible: !root.hasConfirmation
       width: parent.width
       height: Math.min(Style.space(120), Math.max(Style.space(38), aiInput.contentHeight + Style.spacing.sm * 2))
       color: Style.controlFill(aiInput.activeFocus, false, root.foreground, root.accent)
@@ -268,8 +269,7 @@ Item {
             }
             return root.strings.t("ai.placeholderGeneric")
           }
-          color: root.foreground
-          opacity: 0.55
+          color: root.secondaryText
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
           elide: Text.ElideRight
@@ -311,6 +311,10 @@ Item {
               if (root.agents.length > 1) root.switchAgentRequested()
               event.accepted = true
             } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) {
+              if (event.isAutoRepeat) {
+                event.accepted = true
+                return
+              }
               var msg = aiInput.text.replace(/^\s+|\s+$/g, "")
               if (msg.length > 0) {
                 root.followEnd = true
@@ -329,7 +333,7 @@ Item {
     id: userComp
     Rectangle {
       implicitHeight: userCol.implicitHeight + Style.spacing.sm * 2
-      color: Util.alpha(root.accent, 0.12)
+      color: Util.alpha(root.accent, 0.11)
       radius: Math.min(Style.cornerRadius, Style.space(6))
 
       Column {
@@ -352,10 +356,11 @@ Item {
         Text {
           width: parent.width
           textFormat: Text.PlainText
-          text: entryData.text
+          text: itemText
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
+          lineHeight: 1.35
           wrapMode: Text.Wrap
         }
       }
@@ -365,19 +370,18 @@ Item {
   Component {
     id: stepComp
     Row {
-      width: transcriptCol.width
+      width: transcriptList.width
       height: Math.max(stepLabel.implicitHeight, Style.space(18))
       spacing: Style.spacing.sm
 
       Text {
         textFormat: Text.PlainText
-        text: entryData.status === "running" ? "◌"
-          : entryData.status === "done" ? "✓"
+        text: itemStatus === "running" ? "◌"
+          : itemStatus === "done" ? "✓"
           : "✕"
-        color: entryData.status === "failed" || entryData.status === "denied"
+        color: itemStatus === "failed" || itemStatus === "denied"
           ? root.urgent
-          : (entryData.status === "done" ? root.accent : root.foreground)
-        opacity: entryData.status === "running" ? 0.85 : 1.0
+          : (itemStatus === "done" ? root.accent : root.foreground)
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         anchors.verticalCenter: parent.verticalCenter
@@ -386,9 +390,8 @@ Item {
       Text {
         id: stepKindText
         textFormat: Text.PlainText
-        text: root.strings ? root.strings.t("step.kind." + entryData.kind) : entryData.kind
-        color: root.foreground
-        opacity: 0.75
+        text: root.strings ? root.strings.t("step.kind." + itemKind) : itemKind
+        color: root.secondaryText
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         font.bold: true
@@ -399,9 +402,8 @@ Item {
         id: stepLabel
         width: Math.max(0, parent.width - stepKindText.implicitWidth - stepStatusText.implicitWidth - Style.spacing.sm * 3 - Style.space(14))
         textFormat: Text.PlainText
-        text: entryData.detail
-        color: root.foreground
-        opacity: 0.75
+        text: itemDetail
+        color: root.secondaryText
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         elide: Text.ElideMiddle
@@ -411,9 +413,8 @@ Item {
       Text {
         id: stepStatusText
         textFormat: Text.PlainText
-        text: root.strings ? root.strings.t("step.status." + entryData.status) : entryData.status
-        color: entryData.status === "failed" || entryData.status === "denied" ? root.urgent : root.foreground
-        opacity: 0.65
+        text: root.strings ? root.strings.t("step.status." + itemStatus) : itemStatus
+        color: itemStatus === "failed" || itemStatus === "denied" ? root.urgent : root.secondaryText
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         anchors.verticalCenter: parent.verticalCenter
@@ -425,11 +426,13 @@ Item {
     id: assistantComp
     Text {
       textFormat: Text.MarkdownText
-      text: Logic.sanitizeMarkdown(entryData.text)
+      text: Logic.sanitizeMarkdown(itemText)
       color: root.foreground
       linkColor: root.accent
+      palette.link: root.accent
       font.family: root.fontFamily
       font.pixelSize: Style.font.body
+      lineHeight: 1.35
       wrapMode: Text.Wrap
       onLinkActivated: function(link) {
         if (Logic.isSafeExternalUrl(link)) Qt.openUrlExternally(link)

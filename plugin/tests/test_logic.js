@@ -116,4 +116,58 @@ assert.strictEqual(L.nextBackoffMs(0), 300);
 assert.strictEqual(L.nextBackoffMs(1), 600);
 assert.strictEqual(L.nextBackoffMs(10), 10000);
 
+// 6. escapeControlCharsVisibly & validateConfirm (ai.confirm + ai.snapshot.pending)
+assert.strictEqual(
+  L.escapeControlCharsVisibly("line1\n\tline2\u0000\u202E\u200B\x1b"),
+  "line1\n\tline2\\u{0000}\\u{202E}\\u{200B}\\u{001B}"
+);
+
+{
+  const okConfirm = L.parseServerEvent(JSON.stringify({
+    ev: "ai.confirm",
+    request: "r1",
+    kind: "command",
+    detail: "rm \u202Efile\n\techo ok",
+    reason: "Clean\u200B up",
+    danger: true
+  }));
+  assert.strictEqual(okConfirm.detailUnshowable, false);
+  assert.strictEqual(okConfirm.detail, "rm \\u{202E}file\n\techo ok");
+  assert.strictEqual(okConfirm.reason, "Clean\\u{200B} up");
+  assert.strictEqual(okConfirm.reasonTruncated, false);
+
+  const tooLong = L.parseServerEvent(JSON.stringify({
+    ev: "ai.confirm",
+    request: "r2",
+    kind: "command",
+    detail: "a".repeat(L.MAX_DETAIL_LEN + 1),
+    reason: "x".repeat(L.MAX_REASON_LEN + 10),
+    danger: false
+  }));
+  assert.strictEqual(tooLong.detailUnshowable, true);
+  assert.strictEqual(tooLong.detail, "");
+  assert.strictEqual(tooLong.reasonTruncated, true);
+  assert.strictEqual(tooLong.reason.length, L.MAX_REASON_LEN);
+
+  const badTypeSnap = L.parseServerEvent(JSON.stringify({
+    ev: "ai.snapshot",
+    agent: "claude",
+    state: "waiting",
+    entries: [],
+    pending: [{ request: "r3", kind: "edit", detail: 12345, danger: false }]
+  }));
+  assert.strictEqual(badTypeSnap.pending[0].detailUnshowable, true);
+  assert.strictEqual(badTypeSnap.pending[0].detail, "");
+}
+
+// 7. relativeDateInfo
+{
+  const base = new Date(2026, 11, 25, 14, 0, 0).getTime(); // Dec 25, 2026 14:00
+  const sec = (d) => Math.floor((base - d * 86400 * 1000) / 1000);
+  assert.deepStrictEqual(L.relativeDateInfo(sec(0), base), { kind: "today", days: 0 });
+  assert.deepStrictEqual(L.relativeDateInfo(sec(1), base), { kind: "yesterday", days: 1 });
+  assert.deepStrictEqual(L.relativeDateInfo(sec(3), base), { kind: "days", days: 3 });
+  assert.deepStrictEqual(L.relativeDateInfo(sec(10), base), { kind: "absolute", days: 10 });
+}
+
 console.log("All FjodrLogic tests passed.");

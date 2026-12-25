@@ -1,6 +1,5 @@
 import Quickshell
 import Quickshell.Io
-import Quickshell.Hyprland
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
@@ -26,6 +25,7 @@ BorderSurface {
   property color selectedText: Commons.Color.menu.selectedText
   property color accent: Commons.Color.accent
   property color urgent: Commons.Color.urgent
+  readonly property color secondaryText: Util.mix(root.background, root.foreground, 0.76)
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
   property int contentMargin: Style.spacing.panelPadding
@@ -50,13 +50,14 @@ BorderSurface {
   property int selectedIndex: 0
   property bool userMovedSelection: false
   property string actionError: ""
+  property var pendingActivation: null
 
   // AI & Confirmation state
   property var agents: []
   property string currentAgent: ""
   property string aiState: "idle" // idle | starting | ready | working | waiting | failed
   property string aiError: ""
-  property var aiEntries: []
+  property string pendingAiDelta: ""
   property var pendingConfirms: []
   property var attachedFile: null
   property bool aiOpenedOnService: false
@@ -88,12 +89,16 @@ BorderSurface {
     directory: Qt.resolvedUrl("i18n")
   }
 
+  ListModel { id: resultsModel }
+  ListModel { id: aiEntriesModel }
+
   function onOpened() {
     root.actionError = ""
+    root.cancelPendingActivation()
     if (root.hasUnfinishedAi) {
       root.mode = "ai"
       Qt.callLater(function() {
-        if (root.activeConfirm) confirmPanel.forceActiveFocus()
+        if (root.activeConfirm) confirmPanel.restartGuard()
         else aiConv.focusInput()
       })
     } else {
@@ -125,6 +130,11 @@ BorderSurface {
     sendJson({ op: "query", id: root.queryId, q: String(text || ""), limit: 12 })
   }
 
+  function cancelPendingActivation() {
+    root.pendingActivation = null
+    pendingActivationTimer.stop()
+  }
+
   function agentDisplayName(agent) {
     if (!agent) return strings.t("search.askGeneric")
     return agent.charAt(0).toUpperCase() + agent.slice(1)
@@ -137,11 +147,39 @@ BorderSurface {
     return Quickshell.iconPath(val, true)
   }
 
-  function formatDate(unixSeconds) {
-    if (unixSeconds === null || unixSeconds === undefined) return ""
+  function formatItemDate(unixSeconds) {
+    var info = Logic.relativeDateInfo(unixSeconds)
+    if (info.kind === "none") return ""
+    if (info.kind === "today") return strings.t("date.today")
+    if (info.kind === "yesterday") return strings.t("date.yesterday")
+    if (info.kind === "days") return strings.t("date.days").arg(Commons.I18n.formatNumber(info.days))
     var d = new Date(Number(unixSeconds) * 1000)
-    if (isNaN(d.getTime())) return ""
     return d.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)
+  }
+
+  function buildSearchFooterHints() {
+    if (resultsModel.count === 0 || root.selectedIndex < 0 || root.selectedIndex >= resultsModel.count) {
+      return strings.t("hint.tabAskAi") + " · " + strings.t("hint.escClose")
+    }
+    var row = resultsModel.get(root.selectedIndex)
+    if (!row) {
+      return strings.t("hint.tabAskAi") + " · " + strings.t("hint.escClose")
+    }
+    if (row.rowType === "ask") {
+      return strings.t("hint.enterAsk") + " · " + strings.t("hint.escClear")
+    }
+    var actions = []
+    try { actions = JSON.parse(row.actionsJson || "[]") } catch (e) { actions = [] }
+
+    var hints = [strings.t("hint.enterOpen")]
+    var hasTextSelection = searchInput.selectedText.length > 0
+    if (actions.indexOf("reveal") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlEnterReveal"))
+    if (!hasTextSelection && actions.indexOf("copy-path") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlCCopyPath"))
+    else if (actions.indexOf("copy-file") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlShiftCCopyFile"))
+    else if (actions.indexOf("terminal") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlTTerminal"))
+
+    hints.push(strings.t("hint.tabAsk"))
+    return hints.slice(0, 4).join(" · ")
   }
 
   function rebuildRowsModel() {
@@ -210,6 +248,15 @@ BorderSurface {
     resultsList.positionViewAtIndex(next, ListView.Contain)
   }
 
+  function requestActivateSelected(actionOverride) {
+    if (root.lastReceivedQueryId < root.queryId) {
+      root.pendingActivation = { actionOverride: actionOverride }
+      pendingActivationTimer.restart()
+      return
+    }
+    root.activateRow(root.selectedIndex, actionOverride)
+  }
+
   function activateRow(index, actionOverride) {
     if (index < 0 || index >= resultsModel.count) return
     var row = resultsModel.get(index)
@@ -233,6 +280,7 @@ BorderSurface {
   }
 
   function enterAiMode(initialText, sendNow, fileToAttach) {
+    root.cancelPendingActivation()
     root.mode = "ai"
     root.actionError = ""
     root.attachedFile = fileToAttach || null
@@ -250,12 +298,16 @@ BorderSurface {
     }
 
     Qt.callLater(function() {
-      if (root.activeConfirm) confirmPanel.forceActiveFocus()
+      if (root.activeConfirm) confirmPanel.restartGuard()
       else aiConv.focusInput()
     })
   }
 
   function handleTabToAi() {
+    if (root.activeConfirm) {
+      root.enterAiMode("", false, null)
+      return
+    }
     var q = String(searchInput.text || "").replace(/^\s+|\s+$/g, "")
     var fileToAttach = null
     if (root.userMovedSelection && root.selectedIndex >= 0 && root.selectedIndex < resultsModel.count) {
@@ -267,27 +319,39 @@ BorderSurface {
     root.enterAiMode(q, false, fileToAttach)
   }
 
+  function pushAiEntry(type, stepId, kind, detail, status, text) {
+    aiEntriesModel.append({
+      entryType: type,
+      stepId: stepId || "",
+      kind: kind || "",
+      detail: detail || "",
+      status: status || "",
+      text: text || ""
+    })
+  }
+
   function sendAiMessage(text) {
     var clean = String(text || "").replace(/^\s+|\s+$/g, "")
     if (!clean) return
+    root.flushAiDelta()
     if (!root.aiOpenedOnService && root.serviceConnected) {
       root.aiOpenedOnService = true
       sendJson({ op: "ai.open", agent: root.currentAgent || null })
     }
     var ctx = root.attachedFile ? [root.attachedFile.id] : []
-    var nextEntries = root.aiEntries.slice()
-    nextEntries.push({ type: "user", text: clean })
-    root.aiEntries = nextEntries
+    root.pushAiEntry("user", "", "", "", "", clean)
     root.attachedFile = null
     sendJson({ op: "ai.send", text: clean, context: ctx })
   }
 
   function switchAgent() {
     if (root.agents.length < 2) return
+    root.pendingAiDelta = ""
+    deltaFlushTimer.stop()
     var idx = root.agents.indexOf(root.currentAgent)
     var nextAgent = root.agents[(idx + 1) % root.agents.length]
     root.currentAgent = nextAgent
-    root.aiEntries = []
+    aiEntriesModel.clear()
     root.pendingConfirms = []
     root.aiError = ""
     root.aiOpenedOnService = true
@@ -296,27 +360,41 @@ BorderSurface {
 
   function appendAssistantDelta(delta) {
     if (!delta) return
-    var next = root.aiEntries.slice()
-    if (next.length > 0 && next[next.length - 1].type === "assistant") {
-      var last = next[next.length - 1]
-      next[next.length - 1] = { type: "assistant", text: last.text + delta }
+    root.pendingAiDelta += delta
+    if (!deltaFlushTimer.running) deltaFlushTimer.start()
+  }
+
+  function flushAiDelta() {
+    deltaFlushTimer.stop()
+    if (!root.pendingAiDelta) return
+    var chunk = root.pendingAiDelta
+    root.pendingAiDelta = ""
+    var count = aiEntriesModel.count
+    if (count > 0 && aiEntriesModel.get(count - 1).entryType === "assistant") {
+      var prev = aiEntriesModel.get(count - 1).text
+      aiEntriesModel.setProperty(count - 1, "text", prev + chunk)
     } else {
-      next.push({ type: "assistant", text: delta })
+      root.pushAiEntry("assistant", "", "", "", "", chunk)
     }
-    root.aiEntries = next
   }
 
   function upsertStep(step) {
-    var next = root.aiEntries.slice()
-    for (var i = next.length - 1; i >= 0; i--) {
-      if (next[i].type === "step" && next[i].id === step.id) {
-        next[i] = { type: "step", id: step.id, kind: step.kind, detail: step.detail, status: step.status }
-        root.aiEntries = next
+    root.flushAiDelta()
+    for (var i = aiEntriesModel.count - 1; i >= 0; i--) {
+      var row = aiEntriesModel.get(i)
+      if (row.entryType === "step" && row.stepId === step.id) {
+        aiEntriesModel.set(i, {
+          entryType: "step",
+          stepId: step.id,
+          kind: step.kind,
+          detail: step.detail,
+          status: step.status,
+          text: ""
+        })
         return
       }
     }
-    next.push({ type: "step", id: step.id, kind: step.kind, detail: step.detail, status: step.status })
-    root.aiEntries = next
+    root.pushAiEntry("step", step.id, step.kind, step.detail, step.status, "")
   }
 
   function handleServerLine(line) {
@@ -339,6 +417,11 @@ BorderSurface {
       root.selectedIndex = 0
       root.userMovedSelection = false
       root.rebuildRowsModel()
+      if (ev.id === root.queryId && root.pendingActivation !== null) {
+        var act = root.pendingActivation
+        root.cancelPendingActivation()
+        root.activateRow(root.selectedIndex, act.actionOverride)
+      }
     } else if (ev.ev === "acted") {
       if (ev.ok) {
         root.actionError = ""
@@ -353,9 +436,16 @@ BorderSurface {
       if (ev.agent) root.currentAgent = ev.agent
       root.aiError = ev.error || ""
     } else if (ev.ev === "ai.snapshot") {
+      root.pendingAiDelta = ""
+      deltaFlushTimer.stop()
       if (ev.agent) root.currentAgent = ev.agent
       root.aiState = ev.state
-      root.aiEntries = ev.entries
+      aiEntriesModel.clear()
+      for (var s = 0; s < ev.entries.length; s++) {
+        var en = ev.entries[s]
+        if (en.type === "step") root.pushAiEntry("step", en.id, en.kind, en.detail, en.status, "")
+        else root.pushAiEntry(en.type, "", "", "", "", en.text)
+      }
       root.pendingConfirms = ev.pending
       root.aiOpenedOnService = true
     } else if (ev.ev === "ai.text") {
@@ -363,11 +453,12 @@ BorderSurface {
     } else if (ev.ev === "ai.step") {
       root.upsertStep(ev)
     } else if (ev.ev === "ai.confirm") {
+      root.flushAiDelta()
       var nextPending = root.pendingConfirms.slice()
       nextPending.push(ev)
       root.pendingConfirms = nextPending
       if (root.opened && root.mode === "ai") {
-        Qt.callLater(function() { confirmPanel.forceActiveFocus() })
+        Qt.callLater(function() { confirmPanel.restartGuard() })
       }
     } else if (ev.ev === "ai.resolved") {
       var filtered = []
@@ -379,8 +470,23 @@ BorderSurface {
         Qt.callLater(function() { aiConv.focusInput() })
       }
     } else if (ev.ev === "ai.done") {
+      root.flushAiDelta()
       root.aiState = "ready"
     }
+  }
+
+  Timer {
+    id: deltaFlushTimer
+    interval: 50
+    repeat: false
+    onTriggered: root.flushAiDelta()
+  }
+
+  Timer {
+    id: pendingActivationTimer
+    interval: 300
+    repeat: false
+    onTriggered: root.pendingActivation = null
   }
 
   Socket {
@@ -422,8 +528,6 @@ BorderSurface {
   Component.onCompleted: {
     if (root.socketPath) socket.connected = true
   }
-
-  ListModel { id: resultsModel }
 
   PointerMoveGate {
     id: pointerGate
@@ -471,11 +575,44 @@ BorderSurface {
         Text {
           textFormat: Text.PlainText
           text: strings.t("service.retrying")
-          color: root.foreground
-          opacity: 0.75
+          color: root.secondaryText
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
         }
+      }
+    }
+
+    // Non-stealing confirmation notice when typing in search mode
+    Rectangle {
+      visible: root.mode === "search" && root.activeConfirm !== null
+      width: parent.width
+      height: noticeText.implicitHeight + Style.spacing.sm * 2
+      color: Util.alpha(root.activeConfirm && root.activeConfirm.danger ? root.urgent : root.accent, 0.14)
+      border.color: root.activeConfirm && root.activeConfirm.danger ? root.urgent : root.accent
+      border.width: 1
+      radius: Math.min(Style.cornerRadius, Style.space(6))
+
+      Text {
+        id: noticeText
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.margins: Style.spacing.sm
+        textFormat: Text.PlainText
+        text: root.activeConfirm
+          ? strings.t("confirm.noticeBanner").arg(strings.t("step.kind." + root.activeConfirm.kind))
+          : ""
+        color: root.activeConfirm && root.activeConfirm.danger ? root.urgent : root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+        elide: Text.ElideRight
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.enterAiMode("", false, null)
       }
     }
 
@@ -489,19 +626,20 @@ BorderSurface {
       // Search Input Row
       Row {
         width: parent.width
+        height: Style.space(36)
         spacing: Style.spacing.md
 
         Feather {
-          width: Style.space(20)
-          height: Style.space(20)
+          width: Style.space(18)
+          height: Style.space(18)
           color: root.foreground
           accentColor: root.accent
           anchors.verticalCenter: parent.verticalCenter
         }
 
         Item {
-          width: parent.width - Style.space(20) - Style.spacing.md - (indexingPill.visible ? indexingPill.implicitWidth + Style.spacing.md : 0)
-          height: Math.max(Style.space(28), searchInput.implicitHeight)
+          width: parent.width - Style.space(18) - Style.spacing.md - (indexingPill.visible ? indexingPill.implicitWidth + Style.spacing.md : 0)
+          height: parent.height
           anchors.verticalCenter: parent.verticalCenter
 
           Text {
@@ -510,10 +648,9 @@ BorderSurface {
             width: parent.width
             textFormat: Text.PlainText
             text: strings.t("search.placeholder")
-            color: root.foreground
-            opacity: 0.52
+            color: root.secondaryText
             font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
+            font.pixelSize: Style.font.heading + 2
             elide: Text.ElideRight
           }
 
@@ -525,7 +662,7 @@ BorderSurface {
             selectionColor: Style.selectionFillFor(root.foreground, root.accent)
             selectedTextColor: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
+            font.pixelSize: Style.font.heading + 2
             clip: true
             selectByMouse: true
             Accessible.role: Accessible.EditableText
@@ -533,6 +670,7 @@ BorderSurface {
 
             onTextChanged: {
               if (!root.opened || root.mode !== "search") return
+              root.cancelPendingActivation()
               root.actionError = ""
               root.userMovedSelection = false
               root.selectedIndex = 0
@@ -546,6 +684,7 @@ BorderSurface {
               var shift = (event.modifiers & Qt.ShiftModifier) !== 0
 
               if (event.key === Qt.Key_Escape) {
+                root.cancelPendingActivation()
                 if (root.actionError) root.actionError = ""
                 else if (searchInput.text.length > 0) searchInput.text = ""
                 else root.dismissRequested()
@@ -566,17 +705,21 @@ BorderSurface {
                 root.handleTabToAi()
                 event.accepted = true
               } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                if (ctrl) root.activateRow(root.selectedIndex, "reveal")
-                else root.activateRow(root.selectedIndex, null)
+                if (event.isAutoRepeat) {
+                  event.accepted = true
+                  return
+                }
+                if (ctrl) root.requestActivateSelected("reveal")
+                else root.requestActivateSelected(null)
                 event.accepted = true
               } else if (ctrl && shift && event.key === Qt.Key_C) {
-                root.activateRow(root.selectedIndex, "copy-file")
+                root.requestActivateSelected("copy-file")
                 event.accepted = true
               } else if (ctrl && !shift && event.key === Qt.Key_C && searchInput.selectedText.length === 0) {
-                root.activateRow(root.selectedIndex, "copy-path")
+                root.requestActivateSelected("copy-path")
                 event.accepted = true
               } else if (ctrl && event.key === Qt.Key_T) {
-                root.activateRow(root.selectedIndex, "terminal")
+                root.requestActivateSelected("terminal")
                 event.accepted = true
               }
             }
@@ -589,11 +732,17 @@ BorderSurface {
           textFormat: Text.PlainText
           text: strings.t("search.indexing")
           color: root.accent
-          opacity: 0.85
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           anchors.verticalCenter: parent.verticalCenter
         }
+      }
+
+      // Hairline separator between search field and results
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Util.alpha(root.foreground, 0.14)
       }
 
       // Action error banner
@@ -613,7 +762,7 @@ BorderSurface {
         id: resultsList
         visible: resultsModel.count > 0
         width: parent.width
-        height: Math.min(Style.space(360), contentHeight)
+        height: Math.min(Style.space(396), contentHeight)
         model: resultsModel
         reuseItems: true
         clip: true
@@ -627,7 +776,7 @@ BorderSurface {
           target: null
           onWheel: function(event) {
             pointerGate.reset()
-            Util.wheelScroll(resultsList, event, Style.space(44))
+            Util.wheelScroll(resultsList, event, Style.space(48))
           }
         }
 
@@ -649,7 +798,7 @@ BorderSurface {
           readonly property string resolvedIconUrl: rowType === "item" && kind === "app" ? root.resolveAppIcon(icon) : ""
 
           width: resultsList.width
-          height: rowType === "ask" ? Style.space(38) : Style.space(44)
+          height: rowType === "ask" ? Style.space(40) : Style.space(48)
           radius: Math.min(Style.cornerRadius, Style.space(6))
           color: isSelected ? root.selectedBackground : "transparent"
 
@@ -659,10 +808,10 @@ BorderSurface {
             anchors.rightMargin: Style.spacing.sm
             spacing: Style.spacing.md
 
-            // Icon slot
+            // Fixed 24px icon column
             Item {
-              width: Style.space(22)
-              height: Style.space(22)
+              width: Style.space(24)
+              height: Style.space(24)
               anchors.verticalCenter: parent.verticalCenter
 
               Feather {
@@ -696,9 +845,9 @@ BorderSurface {
               }
             }
 
-            // Title + elided folder/subtitle
+            // Title + elided folder/subtitle aligned to one grid
             Column {
-              width: Math.max(0, parent.width - Style.space(22) - metaCol.implicitWidth - Style.spacing.md * (metaCol.visible ? 2 : 1))
+              width: Math.max(0, parent.width - Style.space(24) - metaRow.implicitWidth - Style.spacing.md * (metaRow.visible ? 2 : 1))
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.spacing.xxs
 
@@ -714,7 +863,7 @@ BorderSurface {
                   : rowDelegate.title
                 color: rowDelegate.isSelected ? root.selectedText : root.foreground
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+                font.pixelSize: Style.font.subtitle
                 elide: Text.ElideRight
               }
 
@@ -723,41 +872,49 @@ BorderSurface {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: rowDelegate.subtitle
-                color: rowDelegate.isSelected ? root.selectedText : root.foreground
-                opacity: rowDelegate.isSelected ? 0.85 : 0.6
+                color: rowDelegate.isSelected ? root.selectedText : root.secondaryText
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 elide: Text.ElideMiddle
               }
             }
 
-            // Drive & modified date
-            Column {
-              id: metaCol
+            // Drive tag + date on the same line
+            Row {
+              id: metaRow
               visible: rowDelegate.rowType === "item" && (rowDelegate.drive !== "" || rowDelegate.modified >= 0)
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.spacing.xxs
+              spacing: Style.spacing.sm
 
-              Text {
+              Rectangle {
                 visible: rowDelegate.drive !== ""
-                anchors.right: parent.right
-                textFormat: Text.PlainText
-                text: rowDelegate.drive
-                color: rowDelegate.isSelected ? root.selectedText : root.accent
-                opacity: 0.9
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                width: driveText.implicitWidth + Style.spacing.sm * 2
+                height: driveText.implicitHeight + Style.spacing.xxs * 2
+                radius: Math.min(Style.cornerRadius, Style.space(4))
+                color: Util.alpha(rowDelegate.isSelected ? root.selectedText : root.accent, 0.14)
+                border.color: Util.alpha(rowDelegate.isSelected ? root.selectedText : root.accent, 0.35)
+                border.width: 1
+                anchors.verticalCenter: parent.verticalCenter
+
+                Text {
+                  id: driveText
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: rowDelegate.drive
+                  color: rowDelegate.isSelected ? root.selectedText : root.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
               }
 
               Text {
                 visible: rowDelegate.modified >= 0
-                anchors.right: parent.right
                 textFormat: Text.PlainText
-                text: rowDelegate.modified >= 0 ? root.formatDate(rowDelegate.modified) : ""
-                color: rowDelegate.isSelected ? root.selectedText : root.foreground
-                opacity: rowDelegate.isSelected ? 0.8 : 0.55
+                text: rowDelegate.modified >= 0 ? root.formatItemDate(rowDelegate.modified) : ""
+                color: rowDelegate.isSelected ? root.selectedText : root.secondaryText
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
               }
             }
           }
@@ -788,10 +945,9 @@ BorderSurface {
         text: searchInput.text.trim().length > 0
           ? strings.t("search.noResults").arg(searchInput.text.trim())
           : strings.t("search.empty")
-        color: root.foreground
-        opacity: 0.6
+        color: root.secondaryText
         font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
+        font.pixelSize: Style.font.body
       }
     }
 
@@ -802,21 +958,25 @@ BorderSurface {
       width: parent.width
       maxTranscriptHeight: root.activeConfirm !== null ? Style.space(140) : Style.space(300)
       strings: strings
-      entries: root.aiEntries
+      entriesModel: aiEntriesModel
       aiState: root.aiState
       aiError: root.aiError
       currentAgent: root.currentAgent
       agents: root.agents
       attachedFile: root.attachedFile
+      hasConfirmation: root.activeConfirm !== null
       foreground: root.foreground
       accent: root.accent
       urgent: root.urgent
+      secondaryText: root.secondaryText
       fontFamily: root.fontFamily
 
       onSendRequested: function(text) { root.sendAiMessage(text) }
       onStopRequested: { root.sendJson({ op: "ai.stop" }) }
       onNewConversationRequested: {
-        root.aiEntries = []
+        root.pendingAiDelta = ""
+        deltaFlushTimer.stop()
+        aiEntriesModel.clear()
         root.pendingConfirms = []
         root.attachedFile = null
         root.aiError = ""
@@ -840,6 +1000,7 @@ BorderSurface {
       foreground: root.foreground
       accent: root.accent
       urgent: root.urgent
+      secondaryText: root.secondaryText
       fontFamily: root.fontFamily
 
       onDecided: function(requestId, allow) {
@@ -855,7 +1016,7 @@ BorderSurface {
       }
     }
 
-    // Quiet footer with applicable key hints
+    // Quiet single-line contextual footer
     Text {
       width: parent.width
       textFormat: Text.PlainText
@@ -863,15 +1024,13 @@ BorderSurface {
         if (root.mode === "ai") {
           return root.activeConfirm ? strings.t("hints.confirm") : strings.t("hints.ai")
         }
-        return searchInput.selectedText.length > 0
-          ? strings.t("hints.searchWithSelection")
-          : strings.t("hints.search")
+        return root.buildSearchFooterHints()
       }
-      color: root.foreground
-      opacity: 0.5
+      color: root.secondaryText
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
-      wrapMode: Text.Wrap
+      maximumLineCount: 1
+      elide: Text.ElideRight
     }
   }
 }

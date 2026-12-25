@@ -8,7 +8,7 @@
 
   "search.placeholder": "Buscar archivos, apps o preguntar a la IA…",
   "search.noResults": "Sin resultados para «%1»",
-  "search.empty": "Escribe para buscar o pregunta a la IA",
+  "search.empty": "Escribe para buscar o pulsa Tab para preguntar a la IA",
   "search.indexing": "Indexando discos…",
   "search.askRow": "Preguntar a %1: %2",
   "search.askGeneric": "IA",
@@ -40,14 +40,30 @@
   "step.status.denied": "denegado",
 
   "confirm.title": "Confirmar %1",
-  "confirm.danger": "PELIGRO",
+  "confirm.danger": "Peligro",
+  "confirm.cannotShow": "Los detalles no se pueden mostrar de forma segura. Solo está disponible No.",
   "confirm.reasonLabel": "Motivo del agente:",
+  "confirm.reasonTruncated": " (recortado)",
   "confirm.scrollHint": "Desplázate hasta el final para activar Sí",
+  "confirm.noticeBanner": "Confirmación pendiente (%1) — pulsa Tab para revisar",
   "confirm.no": "No",
   "confirm.yes": "Sí",
 
-  "hints.search": "Enter abrir · Ctrl+Enter mostrar · Ctrl+C copiar ruta · Ctrl+Shift+C copiar archivo · Ctrl+T terminal · Tab IA · Esc cerrar",
-  "hints.searchWithSelection": "Enter abrir · Ctrl+Enter mostrar · Ctrl+Shift+C copiar archivo · Ctrl+T terminal · Tab IA · Esc cerrar",
-  "hints.ai": "Enter enviar · Shift+Enter nueva línea · Ctrl+Tab cambiar agente · Ctrl+. detener · Ctrl+L nueva · Esc buscar",
-  "hints.confirm": "Izquierda/Derecha o Tab elegir · Enter confirmar · Esc denegar"
+  "date.today": "hoy",
+  "date.yesterday": "ayer",
+  "date.days": "%1 días",
+
+  "hint.enterOpen": "↵ Abrir",
+  "hint.enterAsk": "↵ Preguntar IA",
+  "hint.ctrlEnterReveal": "Ctrl+↵ Mostrar",
+  "hint.ctrlCCopyPath": "Ctrl+C Ruta",
+  "hint.ctrlShiftCCopyFile": "Ctrl+Shift+C Archivo",
+  "hint.ctrlTTerminal": "Ctrl+T Terminal",
+  "hint.tabAsk": "Tab Preguntar",
+  "hint.tabAskAi": "Tab Preguntar IA",
+  "hint.escClose": "Esc Cerrar",
+  "hint.escClear": "Esc Limpiar",
+
+  "hints.ai": "↵ Enviar · Ctrl+. Detener · Ctrl+L Nueva · Esc Buscar",
+  "hints.confirm": "←/→ Elegir · ↵ Confirmar · Esc Denegar"
 }
