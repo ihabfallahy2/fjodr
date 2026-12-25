@@ -98,6 +98,11 @@ rollback() {
     omarchy plugin disable asirem.fjodr >/dev/null 2>&1 || true
   fi
 
+  # Before its unit file goes, or the link that starts it would stay.
+  if ! had "$BACKUP/unit/fjodr.service"; then
+    systemctl --user disable --now fjodr.service >/dev/null 2>&1 || true
+  fi
+
   # The earlier files may be links, also ones that only resolve from their own folder.
   rm -f "$BINARY"
   if had "$BACKUP/binary/fjodr"; then cp -a "$BACKUP/binary/fjodr" "$BINARY"; fi
@@ -117,8 +122,6 @@ rollback() {
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   if [[ -e $UNIT ]]; then
     systemctl --user restart fjodr.service >/dev/null 2>&1 || true
-  else
-    systemctl --user stop fjodr.service >/dev/null 2>&1 || true
   fi
   rm -rf "$BACKUP" "$STAGING"
   echo "install.sh: installation failed; previous fjodr files restored" >&2
@@ -156,8 +159,6 @@ echo "Installed binary, systemd unit, and plugin."
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 if ! had "$BACKUP/plugin/asirem.fjodr"; then ROLLBACK_PLUGIN_ENABLED=1; fi
 omarchy plugin enable asirem.fjodr
-# The shell keeps the code of a plugin it has loaded, so an update needs a new shell.
-if had "$BACKUP/plugin/asirem.fjodr"; then omarchy restart shell >/dev/null 2>&1 || true; fi
 
 systemctl --user daemon-reload
 systemctl --user enable fjodr.service >/dev/null
@@ -175,7 +176,7 @@ else
     SHORTCUT_ADDED=1
     echo "Shortcut set: ALT + SPACE."
   else
-    echo "Shortcut not set: the keys are already in use."
+    echo "Shortcut not set. Choose the keys with: fjodr shortcut 'SUPER + SPACE'"
   fi
 fi
 
@@ -196,6 +197,11 @@ else
 fi
 
 REPLACED=0
+# The shell keeps the code of a plugin it has loaded, so an update needs a new shell. This comes
+# last: a failed update never loads the new bar.
+if had "$BACKUP/plugin/asirem.fjodr" && ! omarchy restart shell >/dev/null 2>&1; then
+  echo "The bar still runs the earlier version. Load the new one with: omarchy restart shell" >&2
+fi
 rm -rf "$BACKUP" "$STAGING"
 trap - EXIT
 echo "fjodr installed for the current user."

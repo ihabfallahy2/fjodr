@@ -200,7 +200,7 @@ fn external_rescans_when_watches_are_incomplete() {
     t.mountinfo(&[(&vol, "synthetic-inc")]);
     t.config("watch_budget=1");
     let mut child_cmd = t.cmd();
-    child_cmd.env("FJODR_TEST_EXTERNAL_PERIOD", "1");
+    child_cmd.env("FJODR_TEST_UNCOVERED_PERIOD", "1");
     t.child = Some(child_cmd.arg("service").spawn().unwrap());
     let mut c = t.connect();
     c.wait_ready(8);
@@ -220,6 +220,21 @@ fn external_rescans_when_watches_are_incomplete() {
 }
 
 #[test]
+fn internal_rescans_when_watches_are_incomplete() {
+    let mut t = Temp::new();
+    let vol = t.volume("int-incomplete");
+    fs::create_dir_all(vol.join("a/b/c")).unwrap();
+    t.config(&format!("roots=['{}']\nwatch_budget=1", vol.display()));
+    let mut child_cmd = t.cmd();
+    child_cmd.env("FJODR_TEST_UNCOVERED_PERIOD", "1");
+    t.child = Some(child_cmd.arg("service").spawn().unwrap());
+    let mut c = t.connect();
+    c.wait_ready(8);
+    fs::write(vol.join("a/b/c/later.txt"), b"y").unwrap();
+    c.wait_hits("later", 1, 8);
+}
+
+#[test]
 fn external_complete_watches_skip_periodic_scan() {
     let mut t = Temp::new();
     let vol = t.volume("ext-complete");
@@ -227,7 +242,7 @@ fn external_complete_watches_skip_periodic_scan() {
     t.mountinfo(&[(&vol, "synthetic-comp")]);
     t.config("");
     let mut child_cmd = t.cmd();
-    child_cmd.env("FJODR_TEST_EXTERNAL_PERIOD", "1");
+    child_cmd.env("FJODR_TEST_UNCOVERED_PERIOD", "1");
     t.child = Some(child_cmd.arg("service").spawn().unwrap());
     let mut c = t.connect();
     c.wait_ready(8);

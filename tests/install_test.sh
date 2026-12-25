@@ -56,13 +56,7 @@ chmod 0755 "$FAKE_BIN/systemctl"
 
 cat >"$FAKE_BIN/omarchy" <<'EOF'
 #!/bin/bash
-set -euo pipefail
-case "${1:-} ${2:-} ${3:-}" in
-  "plugin enable "*|"plugin disable "*)
-    exit 0
-    ;;
-esac
-exit 0
+echo "$*" >>"$FJODR_TEST_CALLS"
 EOF
 chmod 0755 "$FAKE_BIN/omarchy"
 
@@ -82,6 +76,7 @@ export PATH="$FAKE_BIN:$PATH"
 export HOME=$HOME_TEST
 export XDG_RUNTIME_DIR=$RUNTIME
 export FJODR_TEST_REPO=$ROOT
+export FJODR_TEST_CALLS=$TMP/calls
 
 TARGET_BINARY=$ROOT/target/release/fjodr
 TARGET_BACKUP=$TMP/real-fjodr
@@ -144,12 +139,16 @@ before_binary=$(sha256sum "$HOME_TEST/.local/bin/fjodr" | cut -d' ' -f1)
 before_unit=$(sha256sum "$HOME_TEST/.config/systemd/user/fjodr.service" | cut -d' ' -f1)
 before_plugin=$(sha256sum "$CONFIG/omarchy/plugins/asirem.fjodr/manifest.json" | cut -d' ' -f1)
 
+grep -Fqx 'restart shell' "$FJODR_TEST_CALLS"
+: >"$FJODR_TEST_CALLS"
 export FJODR_TEST_FAIL_RESTART=1
 if "$ROOT/install.sh" >/dev/null 2>&1; then
   echo "install_test.sh: expected the injected restart failure" >&2
   exit 1
 fi
 unset FJODR_TEST_FAIL_RESTART
+# A failed update must not load the new bar.
+if grep -Fq 'restart shell' "$FJODR_TEST_CALLS"; then exit 1; fi
 
 test "$before_binary" = "$(sha256sum "$HOME_TEST/.local/bin/fjodr" | cut -d' ' -f1)"
 test "$before_unit" = "$(sha256sum "$HOME_TEST/.config/systemd/user/fjodr.service" | cut -d' ' -f1)"

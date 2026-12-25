@@ -71,14 +71,15 @@ fn failure(v: &mut Volume) {
     v.failures = (v.failures + 1).min(7);
     v.due = Some(Instant::now() + Duration::from_secs(60 << (v.failures - 1)))
 }
-fn external_period() -> Duration {
+/// How often a volume is scanned while some of its folders have no watch.
+fn uncovered_period(external: bool) -> Duration {
     #[cfg(debug_assertions)]
-    if let Ok(secs) = std::env::var("FJODR_TEST_EXTERNAL_PERIOD")
+    if let Ok(secs) = std::env::var("FJODR_TEST_UNCOVERED_PERIOD")
         && let Ok(n) = secs.parse::<u64>()
     {
         return Duration::from_secs(n.max(1));
     }
-    Duration::from_secs(86400)
+    Duration::from_secs(if external { 86400 } else { 1800 })
 }
 #[derive(Clone, Copy)]
 enum OpenKind {
@@ -211,25 +212,24 @@ fn pollfd(fd: i32, events: i16) -> libc::pollfd {
     }
 }
 fn settled(v: &Volume) -> bool {
-    v.mount.external
-        && !v.busy
+    !v.busy
         && !v.opening
         && v.index.is_some()
         && v.failures == 0
         && v.due.is_none_or(|t| t > Instant::now())
 }
-fn schedule_external(vs: &mut [Volume], watch: &Watch) {
+fn schedule_uncovered(vs: &mut [Volume], watch: &Watch) {
     let now = Instant::now();
     for v in vs.iter_mut() {
         if !settled(v) {
             continue;
         }
-        if watch.covers(&v.mount.root) {
-            if v.due.is_some_and(|t| t > now) {
-                v.due = None
-            }
-        } else if v.due.is_none() {
-            v.due = Some(now + external_period())
+        let period = uncovered_period(v.mount.external);
+        if !watch.covers(&v.mount.root) {
+            // Never later than one period from now, and an earlier date stays.
+            v.due = Some(v.due.map_or(now + period, |due| due.min(now + period)))
+        } else if v.mount.external {
+            v.due = None
         }
     }
 }
@@ -312,7 +312,7 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
         let ready: Vec<_> = {
             let vs = cat.volumes.lock().unwrap();
             vs.iter()
-                .filter(|v| settled(v))
+                .filter(|v| v.mount.external && settled(v))
                 .map(|v| v.mount.root.clone())
                 .collect()
         };
@@ -321,7 +321,7 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
         }
         let more = watch.expand(&cat);
         if !more {
-            schedule_external(&mut cat.volumes.lock().unwrap(), &watch);
+            schedule_uncovered(&mut cat.volumes.lock().unwrap(), &watch);
         }
         {
             let vs = cat.volumes.lock().unwrap();

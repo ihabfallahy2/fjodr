@@ -1035,7 +1035,8 @@ BorderSurface {
       fontFamily: root.fontFamily
 
       onDecided: function(requestId, allow) {
-        root.sendJson({ op: "ai.decide", request: requestId, allow: allow })
+        // Not sent: keep the question. The snapshot of the next connection says if it still stands.
+        if (!root.sendJson({ op: "ai.decide", request: requestId, allow: allow })) return
         var next = []
         for (var i = 0; i < root.pendingConfirms.length; i++) {
           if (root.pendingConfirms[i].request !== requestId) next.push(root.pendingConfirms[i])

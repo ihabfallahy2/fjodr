@@ -202,16 +202,21 @@ fn write(home: &Path, bind: &str) -> Result<(), String> {
             }
         ))
     };
-    atomic(&own, format!("{MARK}\n{bind}").as_bytes())?;
     if let Some(updated) = updated {
+        // Bindings first: their line does nothing while our own file is missing.
         backup(&bindings)?;
         atomic(&bindings, updated.as_bytes())?
     }
-    Ok(())
+    atomic(&own, format!("{MARK}\n{bind}").as_bytes())
 }
 /// The keys in our own file, if it is in use.
 pub fn current(home: &Path) -> Option<String> {
-    let text = fs::read_to_string(home.join(".config/hypr/fjodr.lua")).ok()?;
+    let dir = home.join(".config/hypr");
+    let text = fs::read_to_string(dir.join("fjodr.lua")).ok()?;
+    let bindings = fs::read_to_string(dir.join("bindings.lua")).ok()?;
+    if text.lines().next() != Some(MARK) || !bindings.lines().any(|l| l.trim() == LINE) {
+        return None;
+    }
     let (keys, _) = text
         .lines()
         .find_map(|l| l.strip_prefix("o.bind(\""))?
@@ -267,6 +272,8 @@ mod tests {
         assert_eq!(read(".config/hypr/fjodr.lua"), format!("{MARK}\nother()\n"));
         write(&home, "o.bind(\"ALT + SPACE\", 1)\n").unwrap();
         assert_eq!(current(&home).as_deref(), Some("ALT + SPACE"));
+        fs::write(dir.join("fjodr.lua"), "o.bind(\"ALT + F1\", 1)\n").unwrap();
+        assert_eq!(current(&home), None);
         fs::write(dir.join("fjodr.lua"), "-- my own\n").unwrap();
         assert!(write(&home, "bind()\n").is_err());
         assert_eq!(read(".config/hypr/fjodr.lua"), "-- my own\n");
