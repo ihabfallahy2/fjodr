@@ -50,6 +50,7 @@ impl Temp {
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            .env("FJODR_TEST_SAME_UNIT", "1")
             .env("FJODR_TEST_MOUNTINFO", self.home.join("mountinfo"));
         c
     }

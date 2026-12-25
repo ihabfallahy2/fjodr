@@ -14,7 +14,7 @@ From the repository:
 ```
 
 The installer builds the Rust binary, installs the systemd user unit and Omarchy plugin,
-enables them, and starts the service. Re-running it updates the installation. Use
+enables them, and starts the service. Codex also needs `bubblewrap`. Re-running it updates the installation. Use
 `./install.sh --no-shortcut` to leave the keyboard binding unchanged.
 
 ## Keys
@@ -42,11 +42,14 @@ fjodr doctor
 
 ## Privacy
 
-Nothing leaves the computer except what you send to the chosen agent. By itself, the agent
-only reads files you attach, system documentation, `/etc` and your Hyprland and Omarchy
-configuration; anything else asks you first, and secret files are refused. Secret folders are
-not indexed. Every change asks for confirmation
-first.
+Nothing leaves the computer except what you send to the chosen agent. Search results stay in
+the bar: the agent only receives the files you attach.
+
+Claude can read, without asking, files you attach, system documentation, `/etc` and your
+Hyprland and Omarchy configuration. Codex asks before every read. Every command and every
+change asks first and shows exactly what will run. Secret files are not indexed and cannot be
+attached. A command you approve runs as you, so read it: fjodr marks the ones that name a
+secret or can destroy data.
 
 ## Uninstall
 

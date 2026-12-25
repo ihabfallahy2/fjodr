@@ -105,7 +105,9 @@ impl Peer {
         let (Some(unit), Some(peer)) = (cgroup(std::process::id()), cgroup(self.0)) else {
             return false;
         };
-        if in_service(&unit, &peer) {
+        // Tests start the service and its clients in the unit that runs the tests.
+        let shared = cfg!(debug_assertions) && env::var_os("FJODR_TEST_SAME_UNIT").is_some();
+        if !shared && in_service(&unit, &peer) {
             return false;
         }
         let mut pid = self.0;

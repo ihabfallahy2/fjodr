@@ -33,8 +33,12 @@ jobs:
           rustup default 1.90.0
           rustup component add rustfmt clippy
 
-      - name: Install shellcheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Install shellcheck and bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck bubblewrap
+          # Ubuntu blocks the user namespaces that bubblewrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Format
         run: cargo fmt --check
