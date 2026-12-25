@@ -25,6 +25,10 @@ fn run() -> Result<(), String> {
     let mut args = env::args_os();
     let _ = args.next();
     let command = args.next().unwrap_or_else(|| "--help".into());
+    if command == "service" {
+        // Each thread would keep its own freed memory: every client and every scan adds one.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
     if command != "service" && command != "scan" {
         // End quietly when the reader of a pipe goes away, as in `fjodr status | head`.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };

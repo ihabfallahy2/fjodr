@@ -251,6 +251,7 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
     let mut watch = Watch::new(&cat)?;
     let mut mounts = fs::File::open("/proc/self/mountinfo")?;
     let mut scans: Vec<Scan> = vec![];
+    let mut expanding = true;
     loop {
         while let Ok(result) = done.try_recv() {
             monitor.finish(result)
@@ -320,6 +321,11 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
             watch.follow(&cat, root)
         }
         let more = watch.expand(&cat);
+        if expanding && !more {
+            // Walking the folders leaves much freed memory behind. Give it back once, at the end.
+            unsafe { libc::malloc_trim(0) };
+        }
+        expanding = more;
         if !more {
             schedule_uncovered(&mut cat.volumes.lock().unwrap(), &watch);
         }
