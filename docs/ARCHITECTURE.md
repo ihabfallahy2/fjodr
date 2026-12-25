@@ -1,0 +1,47 @@
+# Architecture
+
+fjodr has two parts: a bar that only draws, and a service that does everything else.
+
+```
+Alt+Space -> bar (QML, plugin of the Omarchy shell)
+               |  one JSON object per line, Unix socket
+             service (Rust, systemd user unit)
+               |- fjodr-index   file index and search
+               |- fjodr-ai      conversation with Claude or Codex
+               `- apps, history, drives, configuration
+```
+
+| Folder | Holds |
+| --- | --- |
+| `crates/fjodr-proto` | the messages between both; the source of truth |
+| `crates/fjodr-index` | scanning, the segment file, search |
+| `crates/fjodr-ai` | agent processes, confirmations |
+| `crates/fjodr` | the `fjodr` command: service and command line |
+| `plugin` | the bar, plugin id `asirem.fjodr` |
+| `packaging` | systemd unit |
+
+## Rules
+
+- **The bar never blocks the shell.** It runs inside the shell's process, so it does no disk, search or process work.
+- **Search never touches the indexed drive.** Names, sizes and dates come from the index, so a sleeping disk stays asleep.
+- **Scanning runs in its own short-lived process** (`fjodr scan`), at idle priority. A crash or its memory never reaches the service.
+- **The system never changes without a yes.** The agent runs with the user's own agent settings ignored, because those could allow
+  commands in advance. Reading is allowed, except for places that hold secrets; anything else becomes `ai.confirm`, with the exact
+  command or change. No answer is a no.
+- **Everything shown from outside is plain text**, except the assistant's Markdown, which never loads remote resources.
+
+## Paths
+
+| What | Where |
+| --- | --- |
+| Socket (mode 0600) | `$XDG_RUNTIME_DIR/fjodr.sock` |
+| Configuration | `~/.config/fjodr/config.toml` |
+| Index segments, one per file system | `~/.cache/fjodr/<file system id>.seg` |
+| History of opened items | `~/.local/state/fjodr/history` |
+| Agent working folder | `~/.local/state/fjodr/agent` |
+
+## Extensions (later)
+
+The first version ships files, apps and the AI. Third-party extensions come later and keep these decisions: each one is a folder with
+a manifest that declares what it contributes and what it needs, runs as its own process, speaks JSON lines like the bar does, and is
+started only when something it declared is used. It never runs inside the shell or the service.
