@@ -230,7 +230,7 @@ fn makes_software(words: &[&str]) -> bool {
         let object: Vec<_> = words[i + 1..]
             .iter()
             .take(5)
-            .take_while(|w| !LINKS.contains(w) && !(spanish && **w == "a"))
+            .take_while(|w| !(LINKS.contains(w) || spanish && **w == "a"))
             .collect();
         if object.iter().any(|w| OTHER.contains(w))
             || CHANGE.contains(verb) && object.first().is_some_and(|w| KNOWN.contains(w))
