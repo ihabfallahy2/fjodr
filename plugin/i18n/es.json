@@ -1,0 +1,53 @@
+{
+  "a11y.searchInput": "Buscar archivos, aplicaciones o preguntar a la IA",
+  "a11y.resultsList": "Resultados de búsqueda",
+  "a11y.aiInput": "Mensaje para el agente de IA",
+  "a11y.aiTranscript": "Conversación con la IA",
+  "a11y.confirmDetail": "Detalles de la acción solicitada",
+  "a11y.agentSwitch": "Cambiar de agente de IA",
+
+  "search.placeholder": "Buscar archivos, apps o preguntar a la IA…",
+  "search.noResults": "Sin resultados para «%1»",
+  "search.empty": "Escribe para buscar o pregunta a la IA",
+  "search.indexing": "Indexando discos…",
+  "search.askRow": "Preguntar a %1: %2",
+  "search.askGeneric": "IA",
+
+  "service.disconnected": "El servicio fjodr no está en ejecución",
+  "service.retrying": "Reconectando automáticamente…",
+
+  "ai.placeholder": "Pregunta a %1…",
+  "ai.placeholderGeneric": "Pregunta a la IA…",
+  "ai.userLabel": "Tú",
+  "ai.noAgent": "No hay ningún agente de IA disponible",
+  "ai.failed": "El agente falló",
+  "ai.starting": "Iniciando %1…",
+  "ai.thinking": "Trabajando…",
+  "ai.stopped": "Detenido",
+  "ai.contextFile": "Contexto: %1",
+  "ai.linkAddress": "Enlace: %1",
+
+  "step.kind.read": "Leer",
+  "step.kind.search": "Buscar",
+  "step.kind.web": "Web",
+  "step.kind.command": "Comando",
+  "step.kind.edit": "Editar",
+  "step.kind.other": "Paso",
+
+  "step.status.running": "en curso",
+  "step.status.done": "hecho",
+  "step.status.failed": "falló",
+  "step.status.denied": "denegado",
+
+  "confirm.title": "Confirmar %1",
+  "confirm.danger": "PELIGRO",
+  "confirm.reasonLabel": "Motivo del agente:",
+  "confirm.scrollHint": "Desplázate hasta el final para activar Sí",
+  "confirm.no": "No",
+  "confirm.yes": "Sí",
+
+  "hints.search": "Enter abrir · Ctrl+Enter mostrar · Ctrl+C copiar ruta · Ctrl+Shift+C copiar archivo · Ctrl+T terminal · Tab IA · Esc cerrar",
+  "hints.searchWithSelection": "Enter abrir · Ctrl+Enter mostrar · Ctrl+Shift+C copiar archivo · Ctrl+T terminal · Tab IA · Esc cerrar",
+  "hints.ai": "Enter enviar · Shift+Enter nueva línea · Ctrl+Tab cambiar agente · Ctrl+. detener · Ctrl+L nueva · Esc buscar",
+  "hints.confirm": "Izquierda/Derecha o Tab elegir · Enter confirmar · Esc denegar"
+}

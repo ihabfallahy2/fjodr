@@ -1,0 +1,53 @@
+{
+  "a11y.searchInput": "Search files, apps, or ask AI",
+  "a11y.resultsList": "Search results",
+  "a11y.aiInput": "Message for the AI agent",
+  "a11y.aiTranscript": "AI conversation",
+  "a11y.confirmDetail": "Requested action details",
+  "a11y.agentSwitch": "Switch AI agent",
+
+  "search.placeholder": "Search files, apps, or ask AI…",
+  "search.noResults": "No matching files or apps for \"%1\"",
+  "search.empty": "Start typing to search, or ask the AI",
+  "search.indexing": "Indexing drives…",
+  "search.askRow": "Ask %1: %2",
+  "search.askGeneric": "AI",
+
+  "service.disconnected": "fjodr service is not running",
+  "service.retrying": "Reconnecting automatically…",
+
+  "ai.placeholder": "Ask %1…",
+  "ai.placeholderGeneric": "Ask AI…",
+  "ai.userLabel": "You",
+  "ai.noAgent": "No AI agent is available",
+  "ai.failed": "Agent failed",
+  "ai.starting": "Starting %1…",
+  "ai.thinking": "Working…",
+  "ai.stopped": "Stopped",
+  "ai.contextFile": "Context: %1",
+  "ai.linkAddress": "Link: %1",
+
+  "step.kind.read": "Read",
+  "step.kind.search": "Search",
+  "step.kind.web": "Web",
+  "step.kind.command": "Command",
+  "step.kind.edit": "Edit",
+  "step.kind.other": "Step",
+
+  "step.status.running": "running",
+  "step.status.done": "done",
+  "step.status.failed": "failed",
+  "step.status.denied": "denied",
+
+  "confirm.title": "Confirm %1",
+  "confirm.danger": "DANGER",
+  "confirm.reasonLabel": "Agent's reason:",
+  "confirm.scrollHint": "Scroll to the end of the details to enable Yes",
+  "confirm.no": "No",
+  "confirm.yes": "Yes",
+
+  "hints.search": "Enter open · Ctrl+Enter reveal · Ctrl+C copy path · Ctrl+Shift+C copy file · Ctrl+T terminal · Tab ask AI · Esc close",
+  "hints.searchWithSelection": "Enter open · Ctrl+Enter reveal · Ctrl+Shift+C copy file · Ctrl+T terminal · Tab ask AI · Esc close",
+  "hints.ai": "Enter send · Shift+Enter new line · Ctrl+Tab switch agent · Ctrl+. stop · Ctrl+L new · Esc search",
+  "hints.confirm": "Left/Right or Tab choose · Enter confirm · Esc deny"
+}
