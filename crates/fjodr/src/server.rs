@@ -76,11 +76,12 @@ fn peer(s: &UnixStream) -> Option<Peer> {
     }
     Some(Peer::new(cred.pid as u32))
 }
+/// Memory only this process holds. The mapped index is not in it: the kernel can drop it any time.
 fn memory() -> u64 {
     fs::read_to_string("/proc/self/smaps_rollup")
         .unwrap_or_default()
         .lines()
-        .filter(|s| s.starts_with("Private_"))
+        .filter(|s| s.starts_with("Anonymous:"))
         .filter_map(|s| s.split_ascii_whitespace().nth(1)?.parse::<u64>().ok())
         .sum::<u64>()
         * 1024

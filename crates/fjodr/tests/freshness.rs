@@ -250,11 +250,17 @@ fn rename_folder_indexes_children() {
     c.wait_ready(8);
     c.wait_hits("moved-child", 1, 3);
     fs::rename(vol.join("oldname"), vol.join("newname")).unwrap();
-    c.wait_hits("moved-child", 1, 3);
-    let hit = &c.query("moved-child")["items"][0];
-    let subtitle = hit["subtitle"].as_str().unwrap();
-    assert!(subtitle.contains("newname"), "{hit}");
-    assert!(!subtitle.contains("oldname"), "{hit}");
+    let start = Instant::now();
+    loop {
+        let result = c.query("moved-child");
+        let items = result["items"].as_array().unwrap();
+        let at = |i: usize| items[i]["subtitle"].as_str().unwrap();
+        if items.len() == 1 && at(0).contains("newname") && !at(0).contains("oldname") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(3), "{result}");
+        sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

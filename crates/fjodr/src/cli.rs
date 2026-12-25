@@ -76,7 +76,7 @@ pub fn status(root: Option<Option<String>>) -> Result<(), String> {
         None => call(Request::Status)?,
     };
     if let Event::Status { drives, memory } = response {
-        println!("Service running, private memory {memory} bytes");
+        println!("Service running, {:.1} MB of memory", memory as f64 / 1e6);
         for d in drives {
             println!(
                 "{}  {:?}  {} entries  scanned {}",
@@ -113,9 +113,9 @@ pub fn doctor(home: &Path) -> Result<(), String> {
         )
     }
     Config::load(home).map_err(|e| e.to_string())?;
-    println!("Shortcut:");
-    if desktop::shortcut::command(&["status".into()]) != 0 {
-        eprintln!("shortcut status unavailable")
+    match desktop::shortcut::current(home) {
+        Some(keys) => println!("shortcut: {keys}"),
+        None => println!("shortcut: not set. Set it with: fjodr shortcut"),
     }
     result
 }

@@ -25,6 +25,10 @@ fn run() -> Result<(), String> {
     let mut args = env::args_os();
     let _ = args.next();
     let command = args.next().unwrap_or_else(|| "--help".into());
+    if command != "service" && command != "scan" {
+        // End quietly when the reader of a pipe goes away, as in `fjodr status | head`.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let home = || {
         env::var_os("HOME")
             .map(std::path::PathBuf::from)

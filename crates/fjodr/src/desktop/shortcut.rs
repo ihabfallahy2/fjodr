@@ -209,6 +209,15 @@ fn write(home: &Path, bind: &str) -> Result<(), String> {
     }
     Ok(())
 }
+/// The keys in our own file, if it is in use.
+pub fn current(home: &Path) -> Option<String> {
+    let text = fs::read_to_string(home.join(".config/hypr/fjodr.lua")).ok()?;
+    let (keys, _) = text
+        .lines()
+        .find_map(|l| l.strip_prefix("o.bind(\""))?
+        .split_once('"')?;
+    Some(keys.to_owned())
+}
 pub fn command(args: &[String]) -> i32 {
     let result = env::var_os("HOME")
         .ok_or_else(|| "HOME is not set".to_owned())
@@ -256,6 +265,8 @@ mod tests {
             format!("-- mine\n{LINE}\n")
         );
         assert_eq!(read(".config/hypr/fjodr.lua"), format!("{MARK}\nother()\n"));
+        write(&home, "o.bind(\"ALT + SPACE\", 1)\n").unwrap();
+        assert_eq!(current(&home).as_deref(), Some("ALT + SPACE"));
         fs::write(dir.join("fjodr.lua"), "-- my own\n").unwrap();
         assert!(write(&home, "bind()\n").is_err());
         assert_eq!(read(".config/hypr/fjodr.lua"), "-- my own\n");

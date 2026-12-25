@@ -156,6 +156,8 @@ echo "Installed binary, systemd unit, and plugin."
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 if ! had "$BACKUP/plugin/asirem.fjodr"; then ROLLBACK_PLUGIN_ENABLED=1; fi
 omarchy plugin enable asirem.fjodr
+# The shell keeps the code of a plugin it has loaded, so an update needs a new shell.
+if had "$BACKUP/plugin/asirem.fjodr"; then omarchy restart shell >/dev/null 2>&1 || true; fi
 
 systemctl --user daemon-reload
 systemctl --user enable fjodr.service >/dev/null

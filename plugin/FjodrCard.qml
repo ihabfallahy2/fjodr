@@ -93,6 +93,8 @@ BorderSurface {
   ListModel { id: aiEntriesModel }
 
   function onOpened() {
+    root.reconnectAttempt = 0
+    root.connectToService()
     root.actionError = ""
     root.cancelPendingActivation()
     if (root.hasUnfinishedAi) {
@@ -118,7 +120,8 @@ BorderSurface {
   }
 
   function sendJson(obj) {
-    if (!socket.connected) return false
+    var socket = link.item
+    if (!socket || !socket.connected) return false
     socket.write(JSON.stringify(obj) + "\n")
     socket.flush()
     return true
@@ -403,6 +406,13 @@ BorderSurface {
 
     if (ev.ev === "hello") {
       root.agents = ev.agents
+      // A new connection can be a new service, which knows nothing of an earlier conversation.
+      // If there is one, its snapshot comes right after this message.
+      root.pendingAiDelta = ""
+      root.pendingConfirms = []
+      root.aiState = "idle"
+      root.aiError = ""
+      aiEntriesModel.clear()
       if (ev.agent) root.currentAgent = ev.agent
       else if (ev.agents.length > 0) root.currentAgent = ev.agents[0]
       if (root.opened && root.mode === "search") {
@@ -489,44 +499,65 @@ BorderSurface {
     onTriggered: root.pendingActivation = null
   }
 
-  Socket {
-    id: socket
-    path: root.socketPath
+  // Quickshell cannot use a socket again after a failed attempt, so each attempt gets a new one.
+  Component {
+    id: socketComponent
 
-    onConnectionStateChanged: {
-      if (connected) {
-        root.serviceConnected = true
-        root.reconnectAttempt = 0
-        reconnectTimer.stop()
-        root.sendJson({ op: "hello", v: Logic.PROTO_VERSION })
-      } else {
-        root.serviceConnected = false
-        root.aiOpenedOnService = false
-        reconnectTimer.interval = Logic.nextBackoffMs(root.reconnectAttempt)
-        root.reconnectAttempt += 1
-        reconnectTimer.restart()
+    Socket {
+      path: root.socketPath
+      connected: true
+
+      onConnectionStateChanged: {
+        if (connected) {
+          root.serviceConnected = true
+          root.reconnectAttempt = 0
+          reconnectTimer.stop()
+          // A local socket connects while the Loader is still creating it: greet once it is there.
+          Qt.callLater(function() { root.sendJson({ op: "hello", v: Logic.PROTO_VERSION }) })
+        } else {
+          root.serviceConnected = false
+          root.aiOpenedOnService = false
+          reconnectTimer.wait()
+        }
+      }
+
+      parser: SplitParser {
+        onRead: function(line) {
+          root.handleServerLine(line)
+        }
       }
     }
+  }
 
-    parser: SplitParser {
-      onRead: function(line) {
-        root.handleServerLine(line)
-      }
-    }
+  Loader {
+    id: link
+    active: false
+    sourceComponent: socketComponent
   }
 
   Timer {
     id: reconnectTimer
     repeat: false
-    onTriggered: {
-      if (!socket.connected && root.socketPath) {
-        socket.connected = true
-      }
+
+    function wait() {
+      interval = Logic.nextBackoffMs(root.reconnectAttempt)
+      root.reconnectAttempt += 1
+      restart()
     }
+
+    onTriggered: root.connectToService()
+  }
+
+  // A failed attempt changes no state and so reports nothing: the timer keeps trying until one works.
+  function connectToService() {
+    if (root.serviceConnected || !root.socketPath) return
+    reconnectTimer.wait()
+    link.active = false
+    link.active = true
   }
 
   Component.onCompleted: {
-    if (root.socketPath) socket.connected = true
+    root.connectToService()
   }
 
   PointerMoveGate {
