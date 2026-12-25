@@ -57,7 +57,6 @@ pub fn options(home: &Path, c: &Config) -> fjodr_ai::Options {
         workdir: home.join(".local/state/fjodr/agent"),
         idle_timeout: 900,
         confirm_timeout: 120,
-        fjodr: env::current_exe().unwrap_or_default(),
     }
 }
 fn process(pid: u32) -> Option<(u32, u64)> {

@@ -46,7 +46,6 @@ impl Harness {
                 workdir: dir.join("work"),
                 idle_timeout: 30,
                 confirm_timeout: 5,
-                fjodr: PathBuf::from("/usr/bin/fjodr"),
             },
             Box::new(move |ev| {
                 events2.lock().unwrap().push(ev.clone());
@@ -178,7 +177,6 @@ fn missing_agent_is_a_clear_error() {
             workdir: dir.join("work"),
             idle_timeout: 30,
             confirm_timeout: 5,
-            fjodr: PathBuf::from("/usr/bin/fjodr"),
         },
         Box::new(move |ev| {
             let _ = tx.send(ev);
@@ -205,7 +203,7 @@ fn missing_agent_is_a_clear_error() {
 }
 
 #[test]
-fn codex_read_in_workdir_is_automatic() {
+fn codex_read_in_workdir_still_asks() {
     let h = Harness::start(Agent::Codex, "codex-read");
     fs::create_dir_all(h.dir.join("work")).unwrap();
     fs::write(h.dir.join("work/note.txt"), "hello-from-temp\n").unwrap();
@@ -214,7 +212,7 @@ fn codex_read_in_workdir_is_automatic() {
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         match h.rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Event::AiConfirm(_)) => panic!("workdir read should be automatic"),
+            Ok(Event::AiConfirm(c)) => h.conv.decide(&c.request, true),
             Ok(Event::AiText { delta }) => text.push_str(&delta),
             Ok(Event::AiDone { .. }) => break,
             Ok(Event::AiState {
@@ -271,4 +269,28 @@ fn codex_write_asks() {
     h.wait(|e| matches!(e, Event::AiDone { .. }));
     assert_eq!(h.steps().last().unwrap().1, StepStatus::Denied);
     assert!(!h.dir.join("work/x").exists());
+}
+
+#[test]
+fn queued_attachments_are_rechecked_before_use() {
+    let h = Harness::start(Agent::Claude, "claude-write");
+    h.conv.send("first".into(), vec![]);
+    let Event::AiConfirm(c) = h.wait(|e| matches!(e, Event::AiConfirm(_))) else {
+        unreachable!()
+    };
+    let a = h.dir.join("one");
+    let b = h.dir.join("two");
+    for path in [&a, &b] {
+        fs::write(path, "fake").unwrap();
+    }
+    h.conv.send("second".into(), vec![a.clone(), b.clone()]);
+    fs::rename(&a, h.dir.join(".ENV")).unwrap();
+    std::os::unix::fs::symlink(".ENV", a).unwrap();
+    fs::rename(&b, h.dir.join("old")).unwrap();
+    fs::write(b, "replacement").unwrap();
+    h.conv.decide(&c.request, false);
+    for _ in 0..2 {
+        h.wait(|e| matches!(e,Event::Error{message} if message.contains("Attachment changed")));
+    }
+    h.wait(|e| matches!(e, Event::AiConfirm(_)));
 }

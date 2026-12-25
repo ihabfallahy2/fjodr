@@ -1,4 +1,4 @@
-use crate::policy::{self, Op};
+use crate::policy::Op;
 use crate::visible::visible;
 use fjodr_proto::StepKind;
 use serde_json::{Value, json};
@@ -187,11 +187,18 @@ pub fn parse_ask(msg: &Value, cwd: &Path, files: &FileChanges) -> Option<ToolAsk
             } else {
                 String::new()
             };
-            let op = command_op(&command, params, cwd);
-            let kind = match &op {
-                Op::Read(_) => StepKind::Read,
-                Op::List(_) | Op::Search { .. } => StepKind::Search,
+            let kind = match params
+                .pointer("/commandActions/0/type")
+                .and_then(Value::as_str)
+            {
+                Some("read") => StepKind::Read,
+                Some("search" | "listFiles") => StepKind::Search,
                 _ => StepKind::Command,
+            };
+            let op = if command.trim().is_empty() {
+                Op::Invalid
+            } else {
+                Op::Command
             };
             Some(ToolAsk {
                 rpc_id: id,
@@ -223,7 +230,7 @@ pub fn parse_ask(msg: &Value, cwd: &Path, files: &FileChanges) -> Option<ToolAsk
                 method,
                 kind: StepKind::Edit,
                 detail: visible(&detail),
-                op: Op::Write { path },
+                op: Op::Write(vec![path]),
             })
         }
         "item/permissions/requestApproval" => Some(ToolAsk {
@@ -235,42 +242,6 @@ pub fn parse_ask(msg: &Value, cwd: &Path, files: &FileChanges) -> Option<ToolAsk
         }),
         _ => None,
     }
-}
-
-fn command_op(command: &str, params: &Value, cwd: &Path) -> Op {
-    if let Some(actions) = params.get("commandActions").and_then(Value::as_array)
-        && actions.len() == 1
-    {
-        let a = &actions[0];
-        match a.get("type").and_then(Value::as_str) {
-            Some("read") => {
-                let path = a
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|p| policy::resolve(Path::new(p), cwd))
-                    .unwrap_or_else(|| cwd.to_path_buf());
-                return Op::Read(path);
-            }
-            Some("listFiles") => {
-                let path = a
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|p| policy::resolve(Path::new(p), cwd))
-                    .unwrap_or_else(|| cwd.to_path_buf());
-                return Op::List(path);
-            }
-            Some("search") => {
-                let path = a
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|p| policy::resolve(Path::new(p), cwd))
-                    .unwrap_or_else(|| cwd.to_path_buf());
-                return Op::Search { path };
-            }
-            _ => {}
-        }
-    }
-    Op::Command(command.to_string())
 }
 
 pub fn text_delta(msg: &Value) -> Option<String> {
@@ -325,5 +296,19 @@ pub fn classify_error(text: &str) -> String {
         "Codex is over its limit".into()
     } else {
         text.to_string()
+    }
+}
+
+#[test]
+fn command_actions_never_grant_permission() {
+    for (action, command) in [
+        ("read", "cat sample | tee x"),
+        ("listFiles", "find sample -fprint x"),
+        ("search", "rg A sample | tee x"),
+    ] {
+        let msg = json!({"id":1,"method":"item/commandExecution/requestApproval","params":{"itemId":"1","cwd":"/","command":command,"commandActions":[{"type":action,"path":"sample"}]}});
+        let ask = parse_ask(&msg, Path::new("/"), &FileChanges::default()).unwrap();
+        assert!(matches!(ask.op, Op::Command));
+        assert!(ask.detail.contains(command));
     }
 }

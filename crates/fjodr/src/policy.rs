@@ -1,3 +1,5 @@
+pub use fjodr_ai::secrets::secret_file;
+use fjodr_ai::secrets::{SECRET_HOME_PATHS, SECRET_NAMES, secret_place};
 use std::path::{Path, PathBuf};
 
 // Names are excluded everywhere, including when a sensitive folder is moved outside home.
@@ -11,88 +13,18 @@ const EXCLUDED_NAMES: &[&str] = &[
     "$RECYCLE.BIN",
     "System Volume Information",
     ".snapshots",
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".kube",
-    ".docker",
-    ".pki",
-    ".password-store",
-    "keyrings",
-    "Keychains",
-    ".mozilla",
-    ".librewolf",
-    ".zen",
-    ".codex",
-    ".claude",
-    ".gemini",
-    ".local-credentials",
-    ".azure",
-    ".gcloud",
-    ".op",
-    ".bitwarden",
-    ".firefox",
     ".Trash-0",
     ".Trash-1001",
     "RECYCLER",
     "RECYCLED",
     "$Recycle.Bin",
-    ".gpg",
-    ".keepass",
-    ".configstore",
-    ".copilot",
-    ".cursor",
-    ".windsurf",
-    ".thunderbird",
-    ".tor-browser",
-    "google-chrome",
-    "google-chrome-beta",
-    "chromium",
-    "BraveSoftware",
-    "microsoft-edge",
-    "1Password",
-    "Bitwarden",
-    "org.mozilla.firefox",
-    "com.google.Chrome",
-    "com.brave.Browser",
-    "org.chromium.Chromium",
-    ".claude.json",
-    ".opencode",
-    ".aider",
-    ".vault",
-    ".sops",
-    ".secrets",
-    ".auth",
-    ".keychain",
-    ".ssh-agent",
 ];
 
 const EXCLUDED_HOME_PATHS: &[&str] = &[
-    ".config/google-chrome",
-    ".config/chromium",
-    ".config/BraveSoftware",
-    ".config/microsoft-edge",
-    ".config/Code/User/globalStorage",
-    ".local/share/opencode",
-    ".config/opencode",
-    ".config/amp",
-    ".local/share/amp",
-    ".config/age",
-    ".local/share/keyrings",
-    ".local/share/flatpak/app/org.mozilla.firefox",
     ".local/share/Trash",
     ".local/share/containers",
     ".local/share/docker",
-    ".config/gh",
-    ".config/glab-cli",
-    ".config/gcloud",
-    ".config/op",
-    ".config/vivaldi",
-    ".config/opera",
-    ".config/1Password",
-    ".config/Bitwarden",
 ];
-
 const EXCLUDED_ROOT_PATHS: &[&str] = &[
     "/proc",
     "/sys",
@@ -117,12 +49,21 @@ pub fn scan_options(
     if root.starts_with("/tmp") {
         paths.retain(|path| path != Path::new("/tmp"));
     }
-    paths.extend(EXCLUDED_HOME_PATHS.iter().map(|p| home.join(p)));
+    paths.extend(
+        EXCLUDED_HOME_PATHS
+            .iter()
+            .chain(SECRET_HOME_PATHS)
+            .map(|p| home.join(p)),
+    );
     // Keep /run/media available as a separately mounted drive; never scan /run itself.
     if !root.starts_with("/run/media") {
         paths.push(PathBuf::from("/run"));
     }
-    let mut names: Vec<_> = EXCLUDED_NAMES.iter().map(|s| (*s).to_owned()).collect();
+    let mut names: Vec<_> = EXCLUDED_NAMES
+        .iter()
+        .chain(SECRET_NAMES)
+        .map(|s| (*s).to_owned())
+        .collect();
     names.push(format!(".Trash-{}", unsafe { libc::geteuid() }));
     for path in &config.exclusions {
         if path.is_absolute() {
@@ -149,88 +90,11 @@ pub fn scan_options(
     }
 }
 
-/// Results and action contexts must both pass this check.
-pub fn secret_file(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    name == ".env"
-        || name.starts_with(".env.")
-        || [
-            "credentials.",
-            "credential.",
-            "secrets.",
-            "token.",
-            "tokens.",
-            "auth.json",
-            "secret.yaml",
-            "secret.toml",
-            "id_ecdsa.",
-            "id_dsa.",
-            "client_secret",
-            "service-account.",
-            "application_default_credentials.",
-            "private_key.",
-            "id_rsa.",
-            "id_ed25519.",
-        ]
-        .iter()
-        .any(|p| name.starts_with(p))
-        || matches!(
-            name.as_str(),
-            ".git-credentials"
-                | ".dockercfg"
-                | ".bash_history"
-                | ".zsh_history"
-                | ".python_history"
-                | "access_token"
-                | "refresh_token"
-                | ".credentials"
-                | "kubeconfig"
-                | "private_key"
-                | ".envrc"
-                | ".authinfo"
-                | "tokens"
-                | "id_ed25519_sk"
-                | "id_ecdsa_sk"
-        )
-        || matches!(
-            name.as_str(),
-            "id_rsa"
-                | "id_dsa"
-                | "id_ecdsa"
-                | "id_ed25519"
-                | "credentials"
-                | "credentials.json"
-                | "credential.json"
-                | "secrets.json"
-                | "secret.json"
-                | "authorized_keys"
-                | "known_hosts"
-                | ".netrc"
-                | ".npmrc"
-                | ".pypirc"
-                | "token"
-                | "token.json"
-        )
-        || [
-            ".pem",
-            ".key",
-            ".p12",
-            ".pfx",
-            ".keystore",
-            ".ppk",
-            ".kdbx",
-            ".jks",
-        ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-}
-
 pub fn allowed(opt: &fjodr_index::ScanOptions, path: &Path, is_dir: bool) -> bool {
-    !opt.exclude_paths.iter().any(|p| path.starts_with(p))
+    !opt.home
+        .as_ref()
+        .is_some_and(|home| secret_place(path, home))
+        && !opt.exclude_paths.iter().any(|p| path.starts_with(p))
         && !path.components().any(|c| {
             opt.exclude_names
                 .iter()
@@ -270,12 +134,10 @@ mod tests {
     fn scan_never_enters_denied_folders() {
         use std::{
             fs,
-            time::{SystemTime, UNIX_EPOCH},
+            sync::atomic::{AtomicU32, Ordering},
         };
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp =
             std::env::temp_dir().join(format!("fjodr-policy-{}-{unique}", std::process::id()));
         let root = temp.join("tree");

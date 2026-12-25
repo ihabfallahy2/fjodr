@@ -1,7 +1,7 @@
 use crate::Options;
 use crate::claude;
 use crate::codex::{self, FileChanges};
-use crate::policy::{self, Ctx, Verdict};
+use crate::policy::{self, Attachment, Ctx, Verdict};
 use crate::process::AgentProcess;
 use fjodr_proto::{Agent, AiState, Confirm, Entry, Event, Step, StepKind, StepStatus};
 use serde_json::Value;
@@ -14,8 +14,15 @@ use std::time::{Duration, Instant};
 
 enum Cmd {
     Open(Option<Agent>),
-    Send { text: String, context: Vec<PathBuf> },
-    Decide { request: String, allow: bool },
+    Send {
+        text: String,
+        context: Vec<Attachment>,
+        omitted: bool,
+    },
+    Decide {
+        request: String,
+        allow: bool,
+    },
     Stop,
     Reset,
     Shutdown,
@@ -51,8 +58,8 @@ struct State {
     entries: Vec<Entry>,
     pending: Option<Pending>,
     live: Option<Live>,
-    queue: VecDeque<(String, Vec<PathBuf>)>,
-    attached: Vec<PathBuf>,
+    queue: VecDeque<(String, Vec<Attachment>)>,
+    attached: Vec<Attachment>,
     assistant: String,
     last_use: Instant,
     working: bool,
@@ -95,7 +102,17 @@ impl Handle {
         let _ = self.tx.send(Cmd::Open(agent));
     }
     pub fn send_text(&self, text: String, context: Vec<PathBuf>) {
-        let _ = self.tx.send(Cmd::Send { text, context });
+        let n = context.len();
+        let home = home_dir();
+        let context: Vec<_> = context
+            .iter()
+            .filter_map(|path| Attachment::pin(path, &home))
+            .collect();
+        let _ = self.tx.send(Cmd::Send {
+            text,
+            omitted: n != context.len(),
+            context,
+        });
     }
     pub fn decide(&self, request: String, allow: bool) {
         let _ = self.tx.send(Cmd::Decide { request, allow });
@@ -187,12 +204,20 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
                 set_state(st, AiState::Ready, None);
             }
         }
-        Cmd::Send { text, context } => {
+        Cmd::Send {
+            text,
+            context,
+            omitted,
+        } => {
             st.last_use = Instant::now();
             if st.agent.is_none() {
                 st.agent = st.options.agents.first().map(|a| a.0);
             }
-            let context = filter_context(st, context);
+            if omitted {
+                (st.emit)(Event::Error {
+                    message: "Attachment unavailable or contains secrets. It was left out.".into(),
+                });
+            }
             if st.working || st.pending.is_some() {
                 st.queue.push_back((text, context));
                 return;
@@ -223,41 +248,29 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
     }
 }
 
-fn filter_context(st: &mut State, context: Vec<PathBuf>) -> Vec<PathBuf> {
-    let home = home_dir();
-    let mut kept = Vec::new();
-    let mut omitted = false;
-    for path in context {
-        if policy::is_secret_path(&path, &home) {
-            omitted = true;
-        } else {
-            kept.push(path);
-        }
-    }
-    if omitted {
-        (st.emit)(Event::Error {
-            message: "A context path holds secrets and was left out.".into(),
-        });
-    }
-    kept
-}
-
-fn start_turn(st: &mut State, text: String, context: Vec<PathBuf>) {
-    st.attached = context
-        .iter()
-        .map(|p| policy::resolve(p, &st.options.workdir))
-        .collect();
+fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>) {
     st.entries.push(Entry::User { text: text.clone() });
     st.assistant.clear();
     if let Err(e) = ensure_process(st) {
         fail(st, e);
         return;
     }
+    let home = home_dir();
+    context.retain(|a| {
+        if a.valid(&home) {
+            return true;
+        }
+        (st.emit)(Event::Error {
+            message: "Attachment changed or now points to secrets. It was left out.".into(),
+        });
+        false
+    });
+    st.attached = context;
     let mut prompt = text;
     if !st.attached.is_empty() {
         prompt.push_str("\n\nAttached files:\n");
         for p in &st.attached {
-            prompt.push_str(&p.display().to_string());
+            prompt.push_str(&p.path.display().to_string());
             prompt.push('\n');
         }
     }
@@ -304,14 +317,14 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
     }
     ensure_workdir(&st.options.workdir).map_err(|e| e.to_string())?;
     set_state(st, AiState::Starting, None);
-    let instructions = instructions(&st.options);
+    let instructions = instructions();
     match agent {
         Agent::Claude => {
             let args = claude::args(
                 st.options.claude_model.as_deref(),
                 st.saved_session.as_deref(),
                 &home_dir(),
-                &instructions,
+                instructions,
             );
             let proc = AgentProcess::spawn(&bin, &args, &st.options.workdir)
                 .map_err(|e| format!("Could not start Claude: {e}"))?;
@@ -341,7 +354,7 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
                 files: FileChanges::default(),
                 started: false,
             });
-            wait_codex_ready(st, &instructions)?;
+            wait_codex_ready(st, instructions)?;
         }
     }
     Ok(())
@@ -838,13 +851,16 @@ fn ensure_workdir(path: &PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
-fn instructions(options: &Options) -> String {
-    format!(
-        "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
+fn instructions() -> &'static str {
+    "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
 You have no terminal, so use pkexec instead of sudo. Follow the Omarchy skill files if they are present. \
 You may prepare a purchase but never place an order or pay. \
-To find files, run `{} find` with the search words; that command needs the user's confirmation. \
-Do not open secrets such as keys, tokens, credential files or .env files.",
-        options.fjodr.display()
-    )
+You cannot search the user's files. The user can attach results from the bar. \
+Do not open secrets such as keys, tokens, credential files or .env files."
+}
+
+#[test]
+fn no_search_instructions() {
+    assert!(!instructions().contains("fjodr find"));
+    assert!(instructions().contains("attach results from the bar"));
 }
