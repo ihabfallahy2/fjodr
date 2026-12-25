@@ -4,12 +4,18 @@ use fjodr_proto::StepKind;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub fn args(
-    model: Option<&str>,
-    resume: Option<&str>,
-    home: &Path,
-    instructions: &str,
-) -> Vec<String> {
+const TOOLS: &[&str] = &[
+    "Read",
+    "Edit",
+    "Write",
+    "Bash",
+    "Grep",
+    "Glob",
+    "WebSearch",
+    "WebFetch",
+];
+
+pub fn args(model: Option<&str>, resume: Option<&str>, instructions: &str) -> Vec<String> {
     let mut args = vec![
         "-p".into(),
         "--verbose".into(),
@@ -23,10 +29,16 @@ pub fn args(
         "--setting-sources".into(),
         "".into(),
         "--strict-mcp-config".into(),
+        "--safe-mode".into(),
+        "--disable-slash-commands".into(),
+        "--tools".into(),
+        TOOLS.join(","),
+        "--disallowedTools".into(),
+        "ToolSearch,Skill,Agent,Task".into(),
         "--permission-mode".into(),
         "default".into(),
         "--settings".into(),
-        settings_json(home),
+        json!({"permissions":{"ask":TOOLS}}).to_string(),
         "--append-system-prompt".into(),
         instructions.into(),
     ];
@@ -39,39 +51,6 @@ pub fn args(
         args.push(id.into());
     }
     args
-}
-
-fn settings_json(home: &Path) -> String {
-    let deny = secret_deny_rules(home);
-    json!({
-        "permissions": {
-            "ask": [
-                "Bash", "Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit",
-                "WebFetch", "WebSearch", "Task", "Skill", "Agent"
-            ],
-            "deny": deny
-        }
-    })
-    .to_string()
-}
-
-fn secret_deny_rules(home: &Path) -> Vec<String> {
-    let h = home.display();
-    vec![
-        format!("Read({h}/.ssh/**)"),
-        format!("Read({h}/.gnupg/**)"),
-        format!("Read({h}/.aws/**)"),
-        format!("Read({h}/.local/share/keyrings/**)"),
-        format!("Read({h}/.password-store/**)"),
-        format!("Read({h}/.claude/**)"),
-        format!("Read({h}/.codex/**)"),
-        format!("Read({h}/.claude.json)"),
-        "Read(**/.env)".into(),
-        "Read(**/.env.*)".into(),
-        "Read(/etc/shadow)".into(),
-        "Read(/etc/gshadow)".into(),
-        "Read(/etc/ssl/private/**)".into(),
-    ]
 }
 
 pub fn user_message(text: &str) -> String {
@@ -291,4 +270,30 @@ mod tests {
         );
         assert!(detail.contains("\"replace_all\":true"));
     }
+}
+
+#[test]
+fn only_prompted_tools_are_available() {
+    let args = args(None, None, "fake");
+    let arg = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
+    let settings: Value = serde_json::from_str(arg("--settings")).unwrap();
+    assert_eq!(
+        settings["permissions"]["ask"],
+        json!(arg("--tools").split(',').collect::<Vec<_>>())
+    );
+    assert_eq!(
+        arg("--tools"),
+        "Read,Edit,Write,Bash,Grep,Glob,WebSearch,WebFetch"
+    );
+    for flag in [
+        "--strict-mcp-config",
+        "--safe-mode",
+        "--disable-slash-commands",
+    ] {
+        assert!(args.contains(&flag.to_owned()));
+    }
+    assert!(matches!(
+        classify("ToolSearch", &json!({}), Path::new("/")).2,
+        Op::Invalid
+    ));
 }

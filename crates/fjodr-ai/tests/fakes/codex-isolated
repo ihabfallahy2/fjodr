@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+test ! -s "$CODEX_HOME/config.toml"
+test ! -e "$CODEX_HOME/rules/decoy.rules"
+test ! -e .codex/config.toml
+cat sample </dev/null

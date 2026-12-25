@@ -228,13 +228,7 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
         }
         Cmd::Stop => {
             st.last_use = Instant::now();
-            if let Some(p) = st.pending.take() {
-                reply_pending(st, &p, false);
-                (st.emit)(Event::AiResolved {
-                    request: p.request,
-                    allow: false,
-                });
-            }
+            deny_pending(st);
             interrupt(st);
             st.queue.clear();
             finish_turn(st, true);
@@ -321,11 +315,13 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
             let args = claude::args(
                 st.options.claude_model.as_deref(),
                 st.saved_session.as_deref(),
-                &home_dir(),
                 instructions,
             );
-            let proc = AgentProcess::spawn(&bin, &args, &st.options.workdir)
-                .map_err(|e| format!("Could not start Claude: {e}"))?;
+            let proc = AgentProcess::spawn(
+                std::process::Command::new(&bin).args(args),
+                &st.options.workdir,
+            )
+            .map_err(|e| format!("Could not start Claude: {e}"))?;
             st.live = Some(Live {
                 agent,
                 proc,
@@ -338,7 +334,8 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
             });
         }
         Agent::Codex => {
-            let mut proc = AgentProcess::spawn(&bin, &codex::args(), &st.options.workdir)
+            let mut proc = codex::command(&bin, &home_dir(), &st.options.workdir)
+                .and_then(|mut cmd| AgentProcess::spawn(&mut cmd, &st.options.workdir))
                 .map_err(|e| format!("Could not start Codex: {e}"))?;
             proc.write_line(&codex::initialize(1))
                 .map_err(|e| format!("Could not start Codex: {e}"))?;
@@ -769,13 +766,7 @@ fn check_timeouts(st: &mut State) {
 }
 
 fn reset_conversation(st: &mut State) {
-    if let Some(p) = st.pending.take() {
-        reply_pending(st, &p, false);
-        (st.emit)(Event::AiResolved {
-            request: p.request,
-            allow: false,
-        });
-    }
+    deny_pending(st);
     stop_live(st);
     st.entries.clear();
     st.queue.clear();
@@ -794,13 +785,7 @@ fn stop_live(st: &mut State) {
 }
 
 fn fail(st: &mut State, error: String) {
-    if let Some(p) = st.pending.take() {
-        reply_pending(st, &p, false);
-        (st.emit)(Event::AiResolved {
-            request: p.request,
-            allow: false,
-        });
-    }
+    deny_pending(st);
     st.working = false;
     settle_steps(st, StepStatus::Failed);
     stop_live(st);

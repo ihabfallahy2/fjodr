@@ -13,10 +13,8 @@ pub struct AgentProcess {
 }
 
 impl AgentProcess {
-    pub fn spawn(bin: &Path, args: &[String], cwd: &Path) -> std::io::Result<Self> {
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .current_dir(cwd)
+    pub fn spawn(cmd: &mut Command, cwd: &Path) -> std::io::Result<Self> {
+        cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

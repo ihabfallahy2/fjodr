@@ -3,17 +3,74 @@ use crate::visible::visible;
 use fjodr_proto::StepKind;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-pub fn args() -> Vec<String> {
-    vec![
-        "app-server".into(),
-        "--stdio".into(),
-        "--disable".into(),
-        "hooks".into(),
-        "--disable".into(),
-        "apps".into(),
-    ]
+// Unlike exec, app-server has no --ignore-user-config or --ignore-rules.
+// An empty mcp_servers override merges with configured servers. Mask settings
+// in a private mount namespace while leaving CLI login handling unchanged.
+pub fn command(bin: &Path, home: &Path, cwd: &Path) -> std::io::Result<Command> {
+    let root = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    isolated(bin, &root, cwd)
+}
+
+fn isolated(bin: &Path, root: &Path, cwd: &Path) -> std::io::Result<Command> {
+    let mut cmd = Command::new("/usr/bin/bwrap");
+    cmd.args([
+        "--die-with-parent",
+        "--bind",
+        "/",
+        "/",
+        "--dev-bind",
+        "/dev",
+        "/dev",
+    ])
+    .env("CODEX_HOME", root);
+    let config = root.join("config.toml");
+    if config.try_exists()? {
+        let empty = std::fs::File::open("/dev/null")?;
+        cmd.arg("--ro-bind-data")
+            .arg(empty.as_raw_fd().to_string())
+            .arg(config);
+        // Keep only this empty input open for bwrap across exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(empty.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    for path in [root.join("rules"), root.join("skills")].into_iter().chain(
+        cwd.ancestors()
+            .map(|dir| dir.join(".codex"))
+            .filter(|p| p != root),
+    ) {
+        if path.try_exists()? {
+            cmd.arg("--tmpfs").arg(path);
+        }
+    }
+    cmd.arg("--")
+        .arg(bin)
+        .args(["app-server", "--stdio", "-c", "web_search=disabled"]);
+    for feature in [
+        "hooks",
+        "apps",
+        "plugins",
+        "multi_agent",
+        "multi_agent_v2",
+        "shell_snapshot",
+        "skill_mcp_dependency_install",
+        "remote_plugin",
+    ] {
+        cmd.args(["--disable", feature]);
+    }
+    Ok(cmd)
 }
 
 pub fn initialize(id: u64) -> String {
@@ -40,6 +97,7 @@ pub fn thread_start(id: u64, cwd: &Path, model: Option<&str>, instructions: &str
     let mut params = json!({
         "cwd": cwd,
         "approvalPolicy": "untrusted",
+        "config":{"web_search":"disabled"},
         "approvalsReviewer": "user",
         // workspace-write is required so a confirmed write can succeed; untrusted still asks.
         "sandbox": "workspace-write",
@@ -63,6 +121,7 @@ pub fn thread_resume(
         "threadId": thread_id,
         "cwd": cwd,
         "approvalPolicy": "untrusted",
+        "config":{"web_search":"disabled"},
         "approvalsReviewer": "user",
         "sandbox": "workspace-write",
         "developerInstructions": instructions
@@ -143,7 +202,7 @@ impl FileChanges {
         }
     }
 
-    pub fn current(&self, id: &str) -> Option<&Value> {
+    fn current(&self, id: &str) -> Option<&Value> {
         self.by_item.get(id)
     }
 }
@@ -339,4 +398,43 @@ fn complete_patch_required_and_all_targets_checked() {
             assert!(ask.detail.contains(text));
         }
     }
+}
+
+#[test]
+fn cli_ignores_user_and_project_tools() {
+    use std::{
+        fs,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("fjodr-isolation-{}-{id}", std::process::id()));
+    let root = base.join("settings");
+    let cwd = base.join("work");
+    fs::create_dir(&base).unwrap();
+    fs::create_dir_all(root.join("rules")).unwrap();
+    fs::create_dir_all(cwd.join(".codex")).unwrap();
+    for path in [
+        root.join("config.toml"),
+        root.join("rules/decoy.rules"),
+        cwd.join(".codex/config.toml"),
+        cwd.join("sample"),
+    ] {
+        fs::write(path, "decoy").unwrap();
+    }
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/codex-isolated");
+    let mut cmd = isolated(&bin, &root, &cwd).unwrap();
+    let args: Vec<_> = cmd.get_args().collect();
+    for feature in ["apps", "plugins", "hooks", "multi_agent"] {
+        assert!(args.windows(2).any(|p| p == ["--disable", feature]));
+    }
+    assert!(args.iter().any(|a| *a == "web_search=disabled"));
+    let out = cmd.current_dir(&cwd).output().unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("config.toml")).unwrap(),
+        "decoy"
+    );
+    fs::remove_dir_all(&base).unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"decoy");
 }
