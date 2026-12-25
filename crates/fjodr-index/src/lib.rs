@@ -26,6 +26,9 @@ pub struct ScanMode {
     pub names_only: bool,
     /// Sort each folder's `stat` calls by inode number.
     pub rotational: bool,
+    /// Take size and date from the earlier segment for entries it already has. For file systems
+    /// that search the whole folder again for each `stat`.
+    pub reuse: bool,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -85,6 +85,6 @@
   "notice.quota.limit": "%1 is out of quota.",
   "notice.quota.both": "Both agents are out of quota.",
   "notice.quota.both.reset": "Both agents are out of quota. Reset: %1.",
-  "notice.project.opened": "Opened in T3 Code (%1).",
+  "notice.project.opened": "Opened in T3 Code.",
   "notice.project.failed": "Could not open T3 Code: %1"
 }

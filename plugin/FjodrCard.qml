@@ -315,7 +315,10 @@ BorderSurface {
 
   function showNotice(code, values) {
     var key = code
-    var vals = values || []
+    var vals = (values || []).map(function(v) {
+      // A moment comes as seconds since 1970.
+      return /^\d{9,}$/.test(v) ? Qt.formatDateTime(new Date(Number(v) * 1000), "ddd hh:mm") : v
+    })
     if (code === "quota.both" && vals.length > 0) key = "quota.both.reset"
     root.pushAiEntry("notice", "", code || "", "", "", Logic.noticeText(strings, key, vals))
   }

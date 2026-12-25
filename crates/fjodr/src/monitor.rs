@@ -93,6 +93,7 @@ struct Monitor {
     send: mpsc::Sender<Opened>,
     wake: Arc<UnixDatagram>,
     next: u64,
+    starting: bool,
 }
 impl Monitor {
     fn open(&self, v: &Volume, kind: OpenKind) {
@@ -136,6 +137,7 @@ impl Monitor {
                 opening: true,
                 busy: false,
                 dirty: false,
+                gap: self.starting,
                 failures: 0,
                 changes: vec![],
                 generation: self.next,
@@ -177,14 +179,26 @@ impl Monitor {
                 }
                 v.index = Some(Arc::new(RwLock::new(index)));
                 v.scanned = Some(time);
+                let seen = v.segment.with_extension("mount");
+                let mounted = drives::mounted_since(&v.mount.root);
                 if matches!(kind, OpenKind::Final) {
                     v.busy = false;
                     v.failures = 0;
+                    v.gap = false;
+                    let _ = match &mounted {
+                        Some(id) => fs::write(&seen, id),
+                        None => fs::remove_file(&seen),
+                    };
                 }
                 if matches!(kind, OpenKind::Initial) {
                     v.failures = 0;
                     if v.due.is_none() {
-                        if v.mount.external {
+                        // Another computer may have changed a drive that was away. One that stayed
+                        // mounted while the service restarted can wait, like an internal one.
+                        let stayed =
+                            v.gap && mounted.is_some() && fs::read_to_string(seen).ok() == mounted;
+                        v.gap = v.mount.external && stayed;
+                        if v.mount.external && !stayed {
                             v.due = Some(Instant::now())
                         } else {
                             let age = now().saturating_sub(time).max(0) as u64;
@@ -228,7 +242,7 @@ fn schedule_uncovered(vs: &mut [Volume], watch: &Watch) {
         if !watch.covers(&v.mount.root) {
             // Never later than one period from now, and an earlier date stays.
             v.due = Some(v.due.map_or(now + period, |due| due.min(now + period)))
-        } else if v.mount.external {
+        } else if v.mount.external && !v.gap {
             v.due = None
         }
     }
@@ -246,8 +260,10 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
         send,
         wake,
         next: 0,
+        starting: true,
     };
     monitor.reconcile(false)?;
+    monitor.starting = false;
     let mut watch = Watch::new(&cat)?;
     let mut mounts = fs::File::open("/proc/self/mountinfo")?;
     let mut scans: Vec<Scan> = vec![];

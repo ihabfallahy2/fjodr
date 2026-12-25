@@ -150,7 +150,15 @@ fn reset_value(value: Option<&Value>) -> Option<String> {
 
 pub fn looks_like_limit(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("rate") || lower.contains("limit") || lower.contains("quota")
+    [
+        "usage limit",
+        "rate limit",
+        "limit reached",
+        "hit your limit",
+        "quota",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
 }
 
 pub fn looks_like_missing_model(text: &str) -> bool {

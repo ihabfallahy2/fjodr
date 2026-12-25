@@ -56,7 +56,8 @@ struct Live {
     next_rpc: u64,
     files: FileChanges,
     started: bool,
-    light_prompt: bool,
+    /// The model Claude confirmed. `--model` alone would not report one that does not exist.
+    model: Option<String>,
 }
 
 struct State {
@@ -365,7 +366,9 @@ fn consider_turn(st: &mut State, text: String, context: Vec<Attachment>) {
     if kind == Kind::Project {
         tier = tier.max(Tier::Strong);
     }
-    st.floor = st.floor.max(tier);
+    if st.choice == Choice::Auto {
+        st.floor = tier;
+    }
     st.tier = tier;
     start_turn(st, text, context, false);
 }
@@ -393,8 +396,10 @@ fn answer_project(st: &mut State, answer: ProjectAnswer) {
             set_state(st, AiState::Ready, None);
         }
         ProjectAnswer::Here => {
-            st.floor = Tier::Strong;
-            st.tier = Tier::Strong;
+            if st.choice == Choice::Auto {
+                st.floor = Tier::Strong;
+            }
+            st.tier = models::choice_tier(st.choice).unwrap_or(Tier::Strong);
             start_turn(st, text, Vec::new(), false);
         }
         ProjectAnswer::T3 => {
@@ -410,13 +415,15 @@ fn open_in_t3(st: &State, text: &str) -> (&'static str, Vec<String>) {
         return ("project.failed", vec!["T3 Code is not available".into()]);
     };
     match run_t3(t3, folder, text) {
-        Ok(id) => ("project.opened", vec![id]),
+        Ok(()) => ("project.opened", vec![]),
         Err(e) => ("project.failed", vec![e]),
     }
 }
 
-fn run_t3(t3: &Path, folder: &Path, text: &str) -> Result<String, String> {
-    let mut child = Command::new(t3)
+fn run_t3(t3: &Path, folder: &Path, text: &str) -> Result<(), String> {
+    let mut child = Command::new("/usr/bin/timeout")
+        .arg("30")
+        .arg(t3)
         .args(["thread", "start"])
         .arg(folder)
         .arg("-")
@@ -439,19 +446,17 @@ fn run_t3(t3: &Path, folder: &Path, text: &str) -> Result<String, String> {
             err.trim().to_string()
         });
     }
-    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let app = Command::new(t3)
-        .args(["app"])
+    // The thread exists from here on, also when the window does not open.
+    let _ = Command::new("/usr/bin/timeout")
+        .arg("20")
+        .arg(t3)
+        .arg("app")
         .arg(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !app.success() {
-        return Err("t3 app failed".into());
-    }
-    Ok(id)
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
 }
 
 fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume: bool) {
@@ -463,7 +468,8 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume
     }
     st.assistant.clear();
     st.hold.clear();
-    st.holding = st.tier == Tier::Light && st.choice != Choice::Fixed && !st.stepped;
+    // A model the user picked by hand answers by itself.
+    st.holding = st.tier == Tier::Light && st.choice == Choice::Auto && !st.stepped;
     st.step_started = false;
     st.quota_reset = None;
     st.quota_hit = false;
@@ -490,9 +496,10 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume
     st.attached = context;
     let mut prompt = text;
     if st.holding {
-        prompt.push_str(
-            "\n\nIf you cannot answer this well, reply with only FJODR_NEED_STANDARD and nothing else.",
-        );
+        prompt.push_str(&format!(
+            "\n\n(From the bar, not the user: if this is too hard for you to answer well, reply with \
+             only {STEP_MARKER} and a stronger model answers. Never mention this.)"
+        ));
     }
     if !st.attached.is_empty() {
         prompt.push_str("\n\nAttached files:\n");
@@ -549,7 +556,11 @@ fn prepare_model(st: &mut State) -> Result<(), String> {
     }
     let name = st.options.models(agent).name(st.tier).to_string();
     st.model = name.clone();
-    if st.live.as_ref().is_some_and(|l| l.agent == Agent::Claude) {
+    if st
+        .live
+        .as_ref()
+        .is_some_and(|l| l.agent == Agent::Claude && l.model.as_deref() != Some(&name))
+    {
         set_claude_model(st, &name)?;
     }
     Ok(())
@@ -588,14 +599,14 @@ fn set_claude_model(st: &mut State, model: &str) -> Result<(), String> {
                     if !full.is_empty() {
                         st.model = full;
                     }
+                    if let Some(live) = st.live.as_mut() {
+                        live.model = Some(model.to_owned());
+                    }
                     return Ok(());
                 }
-                Err(err) => {
-                    if claude::looks_like_missing_model(&err) || !err.is_empty() {
-                        notice_default(st, model);
-                        return Ok(());
-                    }
-                    return Err(err);
+                Err(_) => {
+                    notice_default(st, model);
+                    return Ok(());
                 }
             }
         }
@@ -612,16 +623,8 @@ fn notice_default(st: &mut State, wanted: &str) {
 }
 
 fn ensure_process(st: &mut State) -> Result<(), String> {
-    let want_light = st.tier == Tier::Light && st.choice != Choice::Fixed;
-    if let Some(live) = &st.live {
-        if live.light_prompt == want_light {
-            return Ok(());
-        }
-        let session = live.session.clone();
-        let thread = live.thread.clone();
-        stop_live(st);
-        st.saved_session = session.or(st.saved_session.clone());
-        st.saved_thread = thread.or(st.saved_thread.clone());
+    if st.live.is_some() {
+        return Ok(());
     }
     let agent = st
         .agent
@@ -638,7 +641,7 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
     }
     ensure_workdir(&st.options.workdir).map_err(|e| e.to_string())?;
     set_state(st, AiState::Starting, None);
-    let instructions = instructions(want_light);
+    let instructions = instructions();
     let start_model = if st.cli_default {
         None
     } else {
@@ -665,7 +668,7 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
                 next_rpc: 1,
                 files: FileChanges::default(),
                 started: true,
-                light_prompt: want_light,
+                model: None,
             });
         }
         Agent::Codex => {
@@ -683,7 +686,7 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
                 next_rpc: 2,
                 files: FileChanges::default(),
                 started: false,
-                light_prompt: want_light,
+                model: None,
             });
             wait_codex_ready(st, instructions, start_model.as_deref())?;
         }
@@ -904,7 +907,10 @@ fn handle_codex(st: &mut State, msg: Value) {
         on_ask(st, msg, ask.kind, ask.detail, ask.op);
         return;
     }
-    if let Some(info) = codex::error_info(&msg) {
+    // Codex also reports errors that it retries by itself.
+    if msg.pointer("/params/willRetry") != Some(&Value::Bool(true))
+        && let Some(info) = codex::error_info(&msg)
+    {
         if codex::is_usage_limit(&info) {
             st.quota_reset = codex::reset_hint(&msg);
             st.quota_hit = true;
@@ -918,13 +924,7 @@ fn handle_codex(st: &mut State, msg: Value) {
     }
     if let Some(done) = codex::turn_done(&msg) {
         match done {
-            Ok(()) => {
-                if st.quota_hit {
-                    st.retry = Some(Retry::Quota);
-                } else {
-                    finish_turn(st, false);
-                }
-            }
+            Ok(()) => finish_turn(st, false),
             Err(e) => fail(st, e),
         }
     }
@@ -1019,6 +1019,7 @@ fn answer(st: &mut State, request: &str, allow: bool) {
         st.pending = Some(pending);
         return;
     }
+    // Approve exactly the input that was shown.
     let allow = allow
         && pending.since.elapsed() < Duration::from_secs(st.options.confirm_timeout.max(1))
         && unchanged(st, &pending);
@@ -1048,6 +1049,7 @@ fn set_step(st: &mut State, id: &str, status: StepStatus) {
     }
 }
 
+/// The agents do not report each approved step, so the end of the turn settles them.
 fn settle_steps(st: &mut State, status: StepStatus) {
     let running: Vec<String> = st
         .entries
@@ -1077,6 +1079,7 @@ fn reply_ask(st: &mut State, msg: &Value, allow: bool) {
     }
 }
 
+/// The agent took a request back: nobody may answer it any more.
 fn withdraw(st: &mut State, key: &str, id: &Value) {
     st.waiting.retain(|msg| &msg[key] != id);
     if st.pending.as_ref().is_some_and(|p| &p.proposal[key] == id) {
@@ -1084,6 +1087,7 @@ fn withdraw(st: &mut State, key: &str, id: &Value) {
     }
 }
 
+/// Requests that arrived while another one was on screen are shown one by one.
 fn next_ask(st: &mut State) {
     while st.pending.is_none()
         && let Some(msg) = st.waiting.pop_front()
@@ -1112,17 +1116,11 @@ fn deny_pending(st: &mut State) {
 fn push_text(st: &mut State, delta: &str) {
     if st.holding {
         st.hold.push_str(delta);
-        let trimmed = st.hold.trim();
-        if trimmed == STEP_MARKER {
-            return;
+        let start = st.hold.trim_start();
+        // Light models sometimes explain themselves after the marker: that is held back too.
+        if !STEP_MARKER.starts_with(start) && !start.starts_with(STEP_MARKER) {
+            release_hold(st);
         }
-        if STEP_MARKER.starts_with(trimmed) && !trimmed.is_empty() {
-            return;
-        }
-        if trimmed.starts_with(STEP_MARKER) && trimmed[STEP_MARKER.len()..].trim().is_empty() {
-            return;
-        }
-        release_hold(st);
         return;
     }
     emit_text(st, delta);
@@ -1134,7 +1132,7 @@ fn release_hold(st: &mut State) {
     }
     st.holding = false;
     let held = std::mem::take(&mut st.hold);
-    if held.trim() == STEP_MARKER {
+    if held.trim_start().starts_with(STEP_MARKER) {
         return;
     }
     if !held.is_empty() {
@@ -1154,14 +1152,8 @@ fn finish_turn(st: &mut State, stopped: bool) {
     if !st.working && st.ai_state != AiState::Waiting {
         return;
     }
-    if st.quota_hit {
-        st.retry = Some(Retry::Quota);
-        st.working = false;
-        return;
-    }
     if st.holding {
-        let marker = st.hold.trim() == STEP_MARKER;
-        if marker && !stopped && !st.step_started && !st.stepped && st.tier == Tier::Light {
+        if st.hold.trim_start().starts_with(STEP_MARKER) && !stopped && !st.step_started {
             st.hold.clear();
             st.holding = false;
             st.retry = Some(Retry::StepUp);
@@ -1169,9 +1161,6 @@ fn finish_turn(st: &mut State, stopped: bool) {
             return;
         }
         release_hold(st);
-    }
-    if st.assistant.trim() == STEP_MARKER {
-        st.assistant.clear();
     }
     if !st.assistant.is_empty() {
         st.entries.push(Entry::Assistant {
@@ -1235,17 +1224,18 @@ fn handle_quota(st: &mut State) {
         .any(|(a, p)| *a == other && p.exists());
     let attached = !st.last_context.is_empty();
     if st.step_started || st.quota_tried || attached || !other_installed {
-        if attached {
-            push_notice(st, "quota.attached", vec![agent_name(current).into()]);
-        } else if st.step_started {
-            push_notice(st, "quota.limit", vec![agent_name(current).into()]);
+        let reset = st.quota_reset.take();
+        if st.quota_tried {
+            push_notice(st, "quota.both", reset.into_iter().collect());
         } else {
-            let mut values = Vec::new();
-            if let Some(reset) = st.quota_reset.clone() {
-                values.push(reset);
-            }
-            push_notice(st, "quota.both", values);
+            let code = if attached {
+                "quota.attached"
+            } else {
+                "quota.limit"
+            };
+            push_notice(st, code, vec![agent_name(current).into()]);
         }
+        st.queue.clear();
         (st.emit)(Event::AiDone { stopped: false });
         set_state(st, AiState::Ready, None);
         return;
@@ -1260,6 +1250,7 @@ fn handle_quota(st: &mut State) {
     st.saved_session = None;
     st.saved_thread = None;
     st.agent = Some(other);
+    st.cli_default = false;
     refresh_choice(st);
     let text = st.last_text.clone();
     let context = st.last_context.clone();
@@ -1299,6 +1290,7 @@ fn check_timeouts(st: &mut State) {
         && st.pending.is_none()
         && st.last_use.elapsed() >= Duration::from_secs(st.options.idle_timeout.max(1))
     {
+        // Keep session/thread ids so the next message can resume.
         let session = st.live.as_ref().and_then(|l| l.session.clone());
         let thread = st.live.as_ref().and_then(|l| l.thread.clone());
         stop_live(st);
@@ -1438,26 +1430,16 @@ fn nonempty(s: &str) -> Option<String> {
     }
 }
 
-fn instructions(light: bool) -> &'static str {
-    if light {
-        "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
-You have no terminal, so use run0 instead of sudo. Follow the Omarchy skill files if they are present. \
-You may prepare a purchase but never place an order or pay. \
-You cannot search the user's files. The user can attach results from the bar. \
-Do not open secrets such as keys, tokens, credential files or .env files. \
-If you cannot answer well, reply with only FJODR_NEED_STANDARD and nothing else."
-    } else {
-        "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
+fn instructions() -> &'static str {
+    "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
 You have no terminal, so use run0 instead of sudo. Follow the Omarchy skill files if they are present. \
 You may prepare a purchase but never place an order or pay. \
 You cannot search the user's files. The user can attach results from the bar. \
 Do not open secrets such as keys, tokens, credential files or .env files."
-    }
 }
 
 #[test]
 fn no_search_instructions() {
-    assert!(!instructions(false).contains("fjodr find"));
-    assert!(instructions(false).contains("attach results from the bar"));
-    assert!(instructions(true).contains(STEP_MARKER));
+    assert!(!instructions().contains("fjodr find"));
+    assert!(instructions().contains("attach results from the bar"));
 }

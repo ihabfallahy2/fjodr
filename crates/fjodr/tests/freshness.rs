@@ -330,6 +330,7 @@ fn names_only_pass_publishes_unknown_size_and_date() {
         ScanMode {
             names_only: true,
             rotational: false,
+            reuse: false,
         },
     )
     .unwrap();
@@ -348,6 +349,7 @@ fn names_only_pass_publishes_unknown_size_and_date() {
         ScanMode {
             names_only: false,
             rotational: true,
+            reuse: false,
         },
     )
     .unwrap();
@@ -466,4 +468,65 @@ fn lookup_exact_path() {
     assert!(index.lookup(&root.join("nope.txt")).is_none());
     let _ = fs::metadata(&seg).unwrap().mtime();
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn scan_reuses_what_the_earlier_segment_knows() {
+    use fjodr_index::{Index, ScanMode, ScanOptions, scan_mode};
+    let mut t = Temp::new();
+    let root = t.volume("reuse");
+    let seg = t.home.join("reuse.seg");
+    let scan = |reuse| {
+        let mode = ScanMode {
+            reuse,
+            ..ScanMode::default()
+        };
+        scan_mode(&root, &seg, &ScanOptions::default(), mode).unwrap();
+        Index::open(&seg, &root).unwrap()
+    };
+    fs::write(root.join("old.txt"), b"x").unwrap();
+    fs::write(root.join("gone.txt"), b"x").unwrap();
+    scan(false);
+    fs::write(root.join("old.txt"), b"longer").unwrap();
+    fs::write(root.join("new.txt"), b"abc").unwrap();
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    let index = scan(true);
+    let size = |name: &str| index.lookup(&root.join(name)).map(|h| h.size);
+    assert_eq!(size("old.txt"), Some(1), "read again instead of reused");
+    assert_eq!(size("new.txt"), Some(3));
+    assert_eq!(size("gone.txt"), None);
+    fs::remove_file(root.join("old.txt")).unwrap();
+    fs::create_dir(root.join("old.txt")).unwrap();
+    assert!(scan(true).lookup(&root.join("old.txt")).unwrap().is_dir);
+}
+
+#[test]
+fn external_that_stayed_mounted_is_not_scanned_on_restart() {
+    let mut t = Temp::new();
+    let vol = t.volume("ext-stayed");
+    fs::write(vol.join("seed.txt"), b"x").unwrap();
+    t.mountinfo(&[(&vol, "synthetic-stayed")]);
+    t.config("");
+    let mut c = t.start();
+    c.wait_ready(8);
+    let first = c.status()["drives"][0]["scanned"].clone();
+    drop(c);
+    let restart = |t: &mut Temp| {
+        let mut child = t.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        sleep(Duration::from_millis(1100));
+        let mut c = t.start();
+        c.wait_ready(8);
+        sleep(Duration::from_millis(1500));
+        c.status()["drives"][0]["scanned"].clone()
+    };
+    assert_eq!(restart(&mut t), first);
+    // Mounted again since then: it may come back changed.
+    for entry in fs::read_dir(t.home.join(".cache/fjodr")).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "mount") {
+            fs::write(entry.path(), "earlier").unwrap();
+        }
+    }
+    assert_ne!(restart(&mut t), first);
 }

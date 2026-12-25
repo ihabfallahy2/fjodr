@@ -96,6 +96,7 @@ fn run() -> Result<(), String> {
                     fjodr_index::ScanMode {
                         names_only: true,
                         rotational: false,
+                        reuse: false,
                     },
                 )
                 .map_err(|e| format!("scan failed: {e}"))?;
@@ -107,6 +108,7 @@ fn run() -> Result<(), String> {
                 fjodr_index::ScanMode {
                     names_only: false,
                     rotational,
+                    reuse: drives::slow_stat(Path::new(&root)),
                 },
             )
             .map_err(|e| format!("scan failed: {e}"))?;

@@ -16,13 +16,15 @@ pub struct Mount {
     pub id: String,
     pub instance: String,
 }
-fn mount_source(root: &Path) -> Option<PathBuf> {
+/// File system type and source of a mounted folder.
+fn mounted(root: &Path) -> Option<(Vec<u8>, PathBuf)> {
     let info = fs::read(source()).ok()?;
     info.split(|b| *b == b'\n').rev().find_map(|line| {
         let mut fields = line.split(|b| *b == b' ');
         let mounted = fields.nth(4).is_some_and(|p| path(p) == root);
-        let source = fields.skip_while(|f| *f != b"-").nth(2)?;
-        mounted.then(|| path(source))
+        let mut fields = fields.skip_while(|f| *f != b"-").skip(1);
+        let (kind, source) = (fields.next()?, fields.next()?);
+        mounted.then(|| (kind.to_vec(), path(source)))
     })
 }
 fn sys_block(device: &Path) -> Option<PathBuf> {
@@ -54,7 +56,8 @@ fn parent_disk(sys: &Path) -> PathBuf {
 /// Physical disk that holds `root`. Device mapper and partitions resolve to the parent.
 /// Unknown devices form their own group, named after the mount.
 pub fn disk_id(root: &Path) -> String {
-    let resolved = mount_source(root)
+    let resolved = mounted(root)
+        .map(|m| m.1)
         .and_then(|source| fs::canonicalize(source).ok())
         .and_then(|device| sys_block(&device))
         .map(|sys| parent_disk(&sys));
@@ -64,7 +67,7 @@ pub fn disk_id(root: &Path) -> String {
 }
 pub fn rotational(root: &Path) -> bool {
     let spinning = || {
-        let source = mount_source(root)?;
+        let source = mounted(root)?.1;
         let device = fs::canonicalize(source).ok()?;
         let sys = sys_block(&device)?;
         let disk = parent_disk(&sys);
@@ -76,8 +79,33 @@ pub fn rotational(root: &Path) -> bool {
     spinning().unwrap_or(true)
 }
 /// Several threads help a lot on solid state drives and make a spinning one slower.
+/// Names this mount, and no other one until the next start of the computer. None on a kernel that
+/// cannot tell (before 6.8).
+pub fn mounted_since(root: &Path) -> Option<String> {
+    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+    use std::os::unix::ffi::OsStrExt;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            STATX_MNT_ID_UNIQUE,
+            &mut st,
+        )
+    };
+    (result == 0 && st.stx_mask & STATX_MNT_ID_UNIQUE != 0)
+        .then(|| format!("{} {}", boot.trim(), st.stx_mnt_id))
+}
+/// Linux finds a name in an exFAT folder by reading it from the start, under one lock for the whole
+/// drive. More threads only wait for each other there, with the processor busy.
+pub fn slow_stat(root: &Path) -> bool {
+    mounted(root).is_some_and(|(kind, _)| kind == b"exfat")
+}
 pub fn scan_threads(root: &Path) -> usize {
-    if rotational(root) {
+    if rotational(root) || slow_stat(root) {
         return 1;
     }
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 6))

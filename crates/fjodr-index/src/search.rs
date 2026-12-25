@@ -365,6 +365,18 @@ fn entry_path(index: &Index, mut id: u32) -> PathBuf {
     path.extend(names.into_iter().rev());
     path
 }
+/// Kind, size and date of every scanned entry.
+pub fn known(index: &Index) -> std::collections::HashMap<PathBuf, (bool, u64, i64)> {
+    let s = &index.segment;
+    (0..s.n)
+        .map(|id| {
+            (
+                entry_path(index, id),
+                (s.is_dir(id), s.size(id), s.modified(id)),
+            )
+        })
+        .collect()
+}
 pub fn lookup(index: &Index, path: &Path) -> Option<Hit> {
     if !path.starts_with(&index.root) {
         return None;

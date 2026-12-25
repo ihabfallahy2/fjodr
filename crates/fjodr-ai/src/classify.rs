@@ -79,7 +79,7 @@ fn has_phrase(folded: &str, phrase: &str) -> bool {
 }
 
 fn starts_as_question(folded: &str) -> bool {
-    let t = folded.trim_start();
+    let t = folded.trim_start_matches(|c: char| !c.is_alphanumeric());
     const STARTS: &[&str] = &[
         "how ", "what ", "why ", "when ", "where ", "who ", "which ", "is ", "are ", "can ",
         "could ", "does ", "do ", "did ", "como ", "que ", "cual ", "cuando ", "donde ", "quien ",
@@ -105,52 +105,7 @@ fn is_project(folded: &str) -> bool {
         return false;
     }
 
-    let software = [
-        "project",
-        "proyecto",
-        "app",
-        "application",
-        "aplicacion",
-        "website",
-        "web site",
-        "sitio web",
-        "repository",
-        "repositorio",
-        "repo",
-        "codebase",
-    ];
-    let make = [
-        "create",
-        "build",
-        "develop",
-        "make",
-        "start",
-        "scaffold",
-        "implement",
-        "write",
-        "crea",
-        "crear",
-        "desarrolla",
-        "desarrollar",
-        "hacer",
-        "haz",
-        "empieza",
-        "empezar",
-        "implementa",
-        "implementar",
-        "construye",
-        "construir",
-        "nuevo",
-        "nueva",
-        "new",
-    ];
-    let asks_make = make
-        .iter()
-        .any(|w| has_word(folded, w) || has_phrase(folded, w));
-    let names_software = software
-        .iter()
-        .any(|w| has_word(folded, w) || has_phrase(folded, w));
-    if asks_make && names_software {
+    if makes_software(&words(folded)) {
         return true;
     }
     if (has_word(folded, "feature")
@@ -170,6 +125,59 @@ fn is_project(folded: &str) -> bool {
         || has_word(folded, "refactoriza")
         || has_word(folded, "refactorizar")
         || has_phrase(folded, "refactor ")
+}
+
+/// A verb that makes something, followed closely by what it makes: "crea una app", but neither
+/// "crea un acceso directo a la app" nor "abre la nueva app".
+fn makes_software(words: &[&str]) -> bool {
+    const ENGLISH: &[&str] = &[
+        "create",
+        "build",
+        "develop",
+        "make",
+        "scaffold",
+        "implement",
+        "program",
+    ];
+    const SPANISH: &[&str] = &[
+        "crea",
+        "creame",
+        "crear",
+        "desarrolla",
+        "desarrollar",
+        "haz",
+        "hazme",
+        "hacer",
+        "implementa",
+        "implementar",
+        "construye",
+        "construir",
+        "programa",
+        "programar",
+    ];
+    const BEGIN: &[&str] = &["start", "begin", "empieza", "empezar", "inicia", "iniciar"];
+    const PROJECT: &[&str] = &["project", "proyecto", "repository", "repositorio", "repo"];
+    const SOFTWARE: &[&str] = &[
+        "app",
+        "application",
+        "aplicacion",
+        "website",
+        "web",
+        "webapp",
+    ];
+    const LINKS: &[&str] = &[
+        "to", "for", "in", "on", "of", "from", "with", "para", "en", "de", "del", "con", "al",
+    ];
+    words.iter().enumerate().any(|(i, verb)| {
+        let spanish = SPANISH.contains(verb);
+        let make = spanish || ENGLISH.contains(verb);
+        (make || BEGIN.contains(verb))
+            && words[i + 1..]
+                .iter()
+                .take(5)
+                .take_while(|w| !LINKS.contains(w) && !(spanish && **w == "a"))
+                .any(|w| PROJECT.contains(w) || make && SOFTWARE.contains(w))
+    })
 }
 
 fn is_standard(folded: &str, original: &str) -> bool {
@@ -219,8 +227,55 @@ fn is_standard(folded: &str, original: &str) -> bool {
         "arreglar",
         "corrige",
         "corregir",
+        "change",
+        "set",
+        "turn",
+        "enable",
+        "disable",
+        "update",
+        "download",
+        "run",
+        "kill",
+        "pon",
+        "ponme",
+        "quita",
+        "sube",
+        "baja",
+        "mata",
+        "apaga",
+        "enciende",
     ];
-    if !starts_as_question(folded) && OPS.iter().any(|w| has_word(folded, w)) {
+    // Spanish verbs change their ending: "instálame", "actualiza", "desactivar".
+    const STEMS: &[&str] = &[
+        "instal",
+        "desinstal",
+        "configur",
+        "reinici",
+        "arregl",
+        "elimin",
+        "renombr",
+        "activa",
+        "desactiv",
+        "actualiz",
+        "descarg",
+        "ejecut",
+        "cambia",
+        "conecta",
+        "desconect",
+    ];
+    const POLITE: &[&str] = &[
+        "can you ",
+        "could you ",
+        "puedes ",
+        "podrias ",
+        "me puedes ",
+    ];
+    let start = folded.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let asks_to_act = POLITE.iter().any(|p| start.starts_with(p));
+    let acts = words(folded)
+        .iter()
+        .any(|w| OPS.contains(w) || STEMS.iter().any(|s| w.starts_with(s)));
+    if (asks_to_act || !starts_as_question(folded)) && acts {
         return true;
     }
     has_phrase(folded, "does not work")
@@ -280,6 +335,30 @@ mod tests {
             ("implement a login feature", false, Kind::Project),
             ("refactor the parser", false, Kind::Project),
             ("Refactoriza el modulo de busqueda", false, Kind::Project),
+            ("Crea una aplicación para mis recetas", false, Kind::Project),
+            ("hazme un proyecto nuevo", false, Kind::Project),
+            ("haz una pequeña web", false, Kind::Project),
+            ("crea un reporte de WhatsApp", false, Kind::Standard),
+            (
+                "crea un acceso directo a la app Spotify",
+                false,
+                Kind::Standard,
+            ),
+            ("abre la nueva app de notas", false, Kind::Standard),
+            ("start the music app", false, Kind::Light),
+            (
+                "haz un resumen de la segunda guerra mundial",
+                false,
+                Kind::Light,
+            ),
+            ("¿Puedes instalar ripgrep?", false, Kind::Standard),
+            ("pon el volumen al 50 %", false, Kind::Standard),
+            ("desactívame el bluetooth", false, Kind::Standard),
+            (
+                "¿Quién descargó el módulo del Apolo 11?",
+                false,
+                Kind::Light,
+            ),
             ("how do I create a project in Rust?", false, Kind::Light),
             ("¿Cómo creo un repositorio?", false, Kind::Light),
             ("Create a new project for a notes app", true, Kind::Standard),
