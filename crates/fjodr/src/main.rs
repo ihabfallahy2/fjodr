@@ -1,3 +1,4 @@
+mod config;
 mod policy;
 
 use std::{env, path::Path, process::ExitCode};
@@ -33,7 +34,21 @@ fn run() -> Result<(), String> {
                 return Err("unexpected scan argument".into());
             }
             let home = env::var_os("HOME").ok_or("HOME is not set")?;
-            let options = policy::scan_options(Path::new(&home), Path::new(&root));
+            let options = policy::scan_options(
+                Path::new(&home),
+                Path::new(&root),
+                &config::Config::load(Path::new(&home)).map_err(|e| e.to_string())?,
+            );
+            unsafe {
+                if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0
+                    || libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) != 0
+                {
+                    return Err(format!(
+                        "scan priority: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
             let stats = fjodr_index::scan(Path::new(&root), Path::new(&segment), &options)
                 .map_err(|e| format!("scan failed: {e}"))?;
             println!("{} entries, {} skipped", stats.entries, stats.skipped);

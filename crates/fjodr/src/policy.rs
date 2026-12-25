@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 const EXCLUDED_NAMES: &[&str] = &[
     "node_modules",
     ".git",
-    "target",
     "__pycache__",
     ".cache",
     ".Trash",
@@ -12,7 +11,6 @@ const EXCLUDED_NAMES: &[&str] = &[
     "$RECYCLE.BIN",
     "System Volume Information",
     ".snapshots",
-    "snapshots",
     ".ssh",
     ".gnupg",
     ".aws",
@@ -25,10 +23,26 @@ const EXCLUDED_NAMES: &[&str] = &[
     ".mozilla",
     ".librewolf",
     ".zen",
-    "credentials",
     ".codex",
     ".claude",
     ".gemini",
+    ".local-credentials",
+    ".azure",
+    ".gcloud",
+    ".op",
+    ".bitwarden",
+    ".firefox",
+    ".Trash-0",
+    ".Trash-1001",
+    "RECYCLER",
+    "RECYCLED",
+    "$Recycle.Bin",
+    ".gpg",
+    ".keepass",
+    ".configstore",
+    ".copilot",
+    ".cursor",
+    ".windsurf",
 ];
 
 const EXCLUDED_HOME_PATHS: &[&str] = &[
@@ -39,6 +53,16 @@ const EXCLUDED_HOME_PATHS: &[&str] = &[
     ".config/BraveSoftware/Brave-Browser",
     ".local/share/keyrings",
     ".local/share/flatpak/app/org.mozilla.firefox",
+    ".local/share/Trash",
+    ".local/share/containers",
+    ".local/share/docker",
+    ".config/gh",
+    ".config/glab-cli",
+    ".config/gcloud",
+    ".config/op",
+    ".config/vivaldi",
+    ".config/opera",
+    ".config/BraveSoftware",
     ".config/1Password",
     ".config/Bitwarden",
 ];
@@ -48,6 +72,9 @@ const EXCLUDED_ROOT_PATHS: &[&str] = &[
     "/sys",
     "/dev",
     "/tmp",
+    "/efi",
+    "/var/tmp",
+    "/var/lib/containerd",
     "/var/lib/docker",
     "/var/lib/containers",
     "/var/lib/snapd",
@@ -55,7 +82,11 @@ const EXCLUDED_ROOT_PATHS: &[&str] = &[
     "/boot/efi",
 ];
 
-pub fn scan_options(home: &Path, root: &Path) -> fjodr_index::ScanOptions {
+pub fn scan_options(
+    home: &Path,
+    root: &Path,
+    config: &crate::config::Config,
+) -> fjodr_index::ScanOptions {
     let mut paths: Vec<PathBuf> = EXCLUDED_ROOT_PATHS.iter().map(PathBuf::from).collect();
     if root.starts_with("/tmp") {
         paths.retain(|path| path != Path::new("/tmp"));
@@ -65,8 +96,27 @@ pub fn scan_options(home: &Path, root: &Path) -> fjodr_index::ScanOptions {
     if !root.starts_with("/run/media") {
         paths.push(PathBuf::from("/run"));
     }
+    let mut names: Vec<_> = EXCLUDED_NAMES.iter().map(|s| (*s).to_owned()).collect();
+    names.push(format!(".Trash-{}", unsafe { libc::geteuid() }));
+    for path in &config.exclusions {
+        if path.is_absolute() {
+            paths.push(path.clone())
+        } else if path.components().count() == 1 {
+            names.push(path.to_string_lossy().into_owned())
+        } else {
+            paths.push(home.join(path))
+        }
+    }
+    paths.push(home.join(".local/state/fjodr"));
+    paths.push(home.join(".config/fjodr"));
+    if root
+        .components()
+        .any(|c| names.iter().any(|n| c.as_os_str() == n.as_str()))
+    {
+        paths.push(root.into())
+    }
     fjodr_index::ScanOptions {
-        exclude_names: EXCLUDED_NAMES.iter().map(|s| (*s).to_owned()).collect(),
+        exclude_names: names,
         exclude_paths: paths,
         home: Some(home.to_owned()),
         threads: 1,
@@ -76,13 +126,33 @@ pub fn scan_options(home: &Path, root: &Path) -> fjodr_index::ScanOptions {
 /// Results and action contexts must both pass this check.
 #[allow(dead_code)]
 pub fn secret_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        // A non-UTF-8 name may conceal a secret suffix; do not expose it.
-        return true;
-    };
-    let name = name.to_ascii_lowercase();
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
     name == ".env"
         || name.starts_with(".env.")
+        || [
+            "credentials.",
+            "credential.",
+            "secrets.",
+            "token.",
+            "tokens.",
+            "id_rsa.",
+            "id_ed25519.",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+        || matches!(
+            name.as_str(),
+            ".git-credentials"
+                | ".envrc"
+                | ".authinfo"
+                | "tokens"
+                | "id_ed25519_sk"
+                | "id_ecdsa_sk"
+        )
         || matches!(
             name.as_str(),
             "id_rsa"
@@ -102,9 +172,18 @@ pub fn secret_file(path: &Path) -> bool {
                 | "token"
                 | "token.json"
         )
-        || [".pem", ".key", ".p12", ".pfx", ".keystore"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".keystore",
+            ".ppk",
+            ".kdbx",
+            ".jks",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 #[cfg(test)]
@@ -113,6 +192,13 @@ mod tests {
 
     #[test]
     fn sensitive_names_are_filtered() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!secret_file(Path::new(std::ffi::OsStr::from_bytes(
+            b"file\xff"
+        ))));
+        assert!(secret_file(Path::new(std::ffi::OsStr::from_bytes(
+            b"file\xff.key"
+        ))));
         for name in [
             ".env",
             ".env.local",
@@ -145,7 +231,12 @@ mod tests {
         fs::write(root.join(".ssh/private-document"), b"").unwrap();
         fs::write(root.join("visible/public-document"), b"").unwrap();
         let segment = temp.join("index.seg");
-        fjodr_index::scan(&root, &segment, &scan_options(&root, &root)).unwrap();
+        fjodr_index::scan(
+            &root,
+            &segment,
+            &scan_options(&root, &root, &Default::default()),
+        )
+        .unwrap();
         let index = fjodr_index::Index::open(&segment, &root).unwrap();
         assert!(index.search("private-document", 10).is_empty());
         assert_eq!(index.search("public-document", 10).len(), 1);
@@ -158,13 +249,18 @@ mod tests {
         let options = scan_options(
             Path::new("/home/example"),
             Path::new("/run/media/example/drive"),
+            &Default::default(),
         );
         assert!(!options.exclude_paths.contains(&PathBuf::from("/run")));
     }
 
     #[test]
     fn sensitive_directories_are_excluded() {
-        let options = scan_options(Path::new("/home/example"), Path::new("/"));
+        let options = scan_options(
+            Path::new("/home/example"),
+            Path::new("/"),
+            &Default::default(),
+        );
         for name in [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".mozilla"] {
             assert!(options.exclude_names.iter().any(|n| n == name));
         }
