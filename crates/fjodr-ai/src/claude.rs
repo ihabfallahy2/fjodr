@@ -110,7 +110,6 @@ pub fn interrupt(request_id: &str) -> String {
 }
 
 pub struct ToolAsk {
-    pub request_id: String,
     pub kind: StepKind,
     pub detail: String,
     pub op: Op,
@@ -120,7 +119,7 @@ pub fn parse_ask(msg: &Value, cwd: &Path) -> Option<ToolAsk> {
     if msg.get("type")?.as_str()? != "control_request" {
         return None;
     }
-    let request_id = msg.get("request_id")?.as_str()?.to_string();
+    msg.get("request_id")?.as_str().filter(|s| !s.is_empty())?;
     let req = msg.get("request")?;
     if req.get("subtype")?.as_str()? != "can_use_tool" {
         return None;
@@ -129,7 +128,6 @@ pub fn parse_ask(msg: &Value, cwd: &Path) -> Option<ToolAsk> {
     let input = req.get("input").cloned().unwrap_or(Value::Null);
     let (kind, detail, op) = classify(&tool, &input, cwd);
     Some(ToolAsk {
-        request_id,
         kind,
         detail: visible(&detail),
         op,

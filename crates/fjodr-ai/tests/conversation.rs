@@ -294,3 +294,42 @@ fn queued_attachments_are_rechecked_before_use() {
     }
     h.wait(|e| matches!(e, Event::AiConfirm(_)));
 }
+
+#[test]
+fn changed_or_withdrawn_asks_are_refused() {
+    for (agent, name, prompt) in [
+        (Agent::Codex, "codex-write", "change"),
+        (Agent::Codex, "codex-write", "withdraw"),
+        (Agent::Claude, "claude-write", "withdraw"),
+    ] {
+        let h = Harness::start(agent, name);
+        h.conv.send(prompt.into(), vec![]);
+        let Event::AiConfirm(c) = h.wait(|e| matches!(e, Event::AiConfirm(_))) else {
+            unreachable!()
+        };
+        h.wait(|e| matches!(e,Event::AiResolved{request,allow:false} if request==&c.request));
+        h.conv.decide(&c.request, true);
+        h.wait(|e| matches!(e, Event::AiDone { .. }));
+        assert!(!h.dir.join("work/x").exists());
+    }
+}
+
+#[test]
+fn old_approval_does_not_apply_to_another_backend() {
+    let mut previous = None;
+    for _ in 0..2 {
+        let h = Harness::start(Agent::Claude, "claude-write");
+        h.conv.send("write".into(), vec![]);
+        let Event::AiConfirm(c) = h.wait(|e| matches!(e, Event::AiConfirm(_))) else {
+            unreachable!()
+        };
+        if let Some(old) = previous.as_deref() {
+            assert_ne!(old, c.request);
+            h.conv.decide(old, true);
+        }
+        h.conv.decide(&c.request, false);
+        h.wait(|e| matches!(e, Event::AiDone { .. }));
+        assert!(!h.dir.join("work/x").exists());
+        previous = Some(c.request);
+    }
+}

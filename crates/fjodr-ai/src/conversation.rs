@@ -32,10 +32,7 @@ struct Pending {
     request: String,
     step: String,
     confirm: Confirm,
-    shown: String,
-    claude_id: Option<String>,
-    codex_id: Option<Value>,
-    codex_method: Option<String>,
+    proposal: Value,
     since: Instant,
 }
 
@@ -226,6 +223,7 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
         }
         Cmd::Decide { request, allow } => {
             st.last_use = Instant::now();
+            pump_agent(st);
             answer(st, &request, allow);
         }
         Cmd::Stop => {
@@ -430,7 +428,7 @@ fn pump_agent(st: &mut State) {
             continue;
         }
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-            deny_malformed(st);
+            deny_pending(st);
             continue;
         };
         handle_msg(st, msg);
@@ -458,6 +456,16 @@ fn handle_msg(st: &mut State, msg: Value) {
 }
 
 fn handle_claude(st: &mut State, msg: Value) {
+    if msg["type"] == "control_cancel_request"
+        || (msg["type"] == "control_request" && st.pending.is_some())
+    {
+        deny_pending(st);
+        if msg["type"] == "control_cancel_request" {
+            return;
+        }
+        reply_ask(st, &msg, false);
+        return;
+    }
     if let Some(id) = claude::session_id(&msg) {
         if let Some(live) = st.live.as_mut() {
             live.session = Some(id.clone());
@@ -468,15 +476,7 @@ fn handle_claude(st: &mut State, msg: Value) {
         push_text(st, &delta);
     }
     if let Some(ask) = claude::parse_ask(&msg, &st.options.workdir) {
-        on_ask(
-            st,
-            ask.kind,
-            ask.detail,
-            ask.op,
-            Some(ask.request_id),
-            None,
-            None,
-        );
+        on_ask(st, msg, ask.kind, ask.detail, ask.op);
         return;
     }
     if msg.get("type").and_then(Value::as_str) == Some("control_request") {
@@ -507,22 +507,26 @@ fn handle_codex(st: &mut State, msg: Value) {
     if let Some(delta) = codex::text_delta(&msg) {
         push_text(st, &delta);
     }
-    let files = st
-        .live
-        .as_ref()
-        .map(|l| l.files.by_item.clone())
-        .unwrap_or_default();
-    let snapshot = FileChanges { by_item: files };
-    if let Some(ask) = codex::parse_ask(&msg, &st.options.workdir, &snapshot) {
-        on_ask(
-            st,
-            ask.kind,
-            ask.detail,
-            ask.op,
-            None,
-            Some(ask.rpc_id),
-            Some(ask.method),
-        );
+    if let Some(p) = &st.pending {
+        let item = p.proposal.pointer("/params/itemId");
+        let withdrawn = match msg["method"].as_str() {
+            Some("serverRequest/resolved" | "$/cancelRequest") => true,
+            Some("item/completed" | "item/started") => msg.pointer("/params/item/id") == item,
+            Some("item/fileChange/patchUpdated") => !unchanged(st, p),
+            _ => false,
+        };
+        if withdrawn {
+            deny_pending(st);
+        }
+    }
+    let Some(live) = &st.live else { return };
+    if let Some(ask) = codex::parse_ask(&msg, &st.options.workdir, &live.files) {
+        if st.pending.is_some() {
+            deny_pending(st);
+            reply_ask(st, &msg, false);
+            return;
+        }
+        on_ask(st, msg, ask.kind, ask.detail, ask.op);
         return;
     }
     if let Some(done) = codex::turn_done(&msg) {
@@ -533,15 +537,11 @@ fn handle_codex(st: &mut State, msg: Value) {
     }
 }
 
-fn on_ask(
-    st: &mut State,
-    kind: StepKind,
-    detail: String,
-    op: policy::Op,
-    claude_id: Option<String>,
-    codex_id: Option<Value>,
-    codex_method: Option<String>,
-) {
+fn on_ask(st: &mut State, proposal: Value, kind: StepKind, detail: String, op: policy::Op) {
+    if !st.working || matches!(op, policy::Op::Invalid) {
+        reply_ask(st, &proposal, false);
+        return;
+    }
     let ctx = Ctx {
         home: home_dir(),
         workdir: st.options.workdir.clone(),
@@ -564,25 +564,18 @@ fn on_ask(
         status: StepStatus::Running,
     }));
     match verdict {
-        Verdict::Allow => reply_ask(
-            st,
-            claude_id.as_deref(),
-            codex_id.as_ref(),
-            codex_method.as_deref(),
-            true,
-        ),
+        Verdict::Allow => reply_ask(st, &proposal, true),
         Verdict::Deny => {
-            reply_ask(
-                st,
-                claude_id.as_deref(),
-                codex_id.as_ref(),
-                codex_method.as_deref(),
-                false,
-            );
+            reply_ask(st, &proposal, false);
             set_step(st, &step_id, StepStatus::Denied);
         }
         Verdict::Confirm => {
-            let request = format!("r{seq}");
+            let Ok(uuid) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") else {
+                reply_ask(st, &proposal, false);
+                set_step(st, &step_id, StepStatus::Denied);
+                return;
+            };
+            let request = uuid.trim().to_owned();
             let confirm = Confirm {
                 request: request.clone(),
                 kind,
@@ -594,16 +587,33 @@ fn on_ask(
                 request: request.clone(),
                 step: step_id,
                 confirm: confirm.clone(),
-                shown: detail,
-                claude_id,
-                codex_id,
-                codex_method,
+                proposal,
                 since: Instant::now(),
             });
             set_state(st, AiState::Waiting, None);
             (st.emit)(Event::AiConfirm(confirm));
         }
     }
+}
+
+fn unchanged(st: &State, p: &Pending) -> bool {
+    let Some(live) = &st.live else { return false };
+    let cwd = &st.options.workdir;
+    let current = match live.agent {
+        Agent::Claude => claude::parse_ask(&p.proposal, cwd).map(|a| (a.detail, a.op)),
+        Agent::Codex => codex::parse_ask(&p.proposal, cwd, &live.files).map(|a| (a.detail, a.op)),
+    };
+    current.is_some_and(|(detail, op)| {
+        detail == p.confirm.detail
+            && policy::judge(
+                &op,
+                &Ctx {
+                    home: home_dir(),
+                    workdir: cwd.clone(),
+                    attached: st.attached.clone(),
+                },
+            ) == Verdict::Confirm
+    })
 }
 
 fn answer(st: &mut State, request: &str, allow: bool) {
@@ -615,7 +625,9 @@ fn answer(st: &mut State, request: &str, allow: bool) {
         return;
     }
     // Approve exactly the input that was shown.
-    let _ = &pending.shown;
+    let allow = allow
+        && pending.since.elapsed() < Duration::from_secs(st.options.confirm_timeout.max(1))
+        && unchanged(st, &pending);
     reply_pending(st, &pending, allow);
     (st.emit)(Event::AiResolved {
         request: pending.request,
@@ -625,13 +637,7 @@ fn answer(st: &mut State, request: &str, allow: bool) {
 }
 
 fn reply_pending(st: &mut State, pending: &Pending, allow: bool) {
-    reply_ask(
-        st,
-        pending.claude_id.as_deref(),
-        pending.codex_id.as_ref(),
-        pending.codex_method.as_deref(),
-        allow,
-    );
+    reply_ask(st, &pending.proposal, allow);
     if !allow {
         set_step(st, &pending.step, StepStatus::Denied);
     }
@@ -663,26 +669,22 @@ fn settle_steps(st: &mut State, status: StepStatus) {
     }
 }
 
-fn reply_ask(
-    st: &mut State,
-    claude_id: Option<&str>,
-    codex_id: Option<&Value>,
-    codex_method: Option<&str>,
-    allow: bool,
-) {
-    if let Some(live) = st.live.as_mut() {
-        if let Some(id) = claude_id {
-            let _ = live.proc.write_line(&claude::control_response(id, allow));
-        }
-        if let (Some(id), Some(method)) = (codex_id, codex_method) {
-            let _ = live
-                .proc
-                .write_line(&codex::approval_reply(id, method, allow));
-        }
+fn reply_ask(st: &mut State, msg: &Value, allow: bool) {
+    let Some(live) = &mut st.live else { return };
+    let line = match live.agent {
+        Agent::Claude => msg["request_id"]
+            .as_str()
+            .map(|id| claude::control_response(id, allow)),
+        Agent::Codex => msg["method"]
+            .as_str()
+            .map(|method| codex::approval_reply(&msg["id"], method, allow)),
+    };
+    if let Some(line) = line {
+        let _ = live.proc.write_line(&line);
     }
 }
 
-fn deny_malformed(st: &mut State) {
+fn deny_pending(st: &mut State) {
     if let Some(p) = st.pending.take() {
         reply_pending(st, &p, false);
         (st.emit)(Event::AiResolved {
@@ -700,6 +702,7 @@ fn push_text(st: &mut State, delta: &str) {
 }
 
 fn finish_turn(st: &mut State, stopped: bool) {
+    deny_pending(st);
     if !st.working && st.ai_state != AiState::Waiting {
         return;
     }
