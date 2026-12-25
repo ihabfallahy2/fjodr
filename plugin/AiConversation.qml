@@ -16,6 +16,10 @@ Item {
   property var agents: []
   property var attachedFile: null
   property bool hasConfirmation: false
+  property bool hasProject: false
+  property string currentModel: ""
+  property string modelChoice: "auto"
+  property bool modelFixed: false
   property color foreground: Commons.Color.menu.text
   property color accent: Commons.Color.accent
   property color urgent: Commons.Color.urgent
@@ -31,13 +35,20 @@ Item {
   signal stopRequested()
   signal newConversationRequested()
   signal switchAgentRequested()
+  signal cycleModelRequested()
   signal detachFileRequested()
   signal backToSearchRequested()
 
   implicitHeight: layoutCol.implicitHeight
 
   function focusInput() {
-    if (!hasConfirmation) aiInput.forceActiveFocus()
+    if (!hasConfirmation && !hasProject) aiInput.forceActiveFocus()
+  }
+
+  function agentModelLabel() {
+    var name = root.currentAgent ? (root.currentAgent.charAt(0).toUpperCase() + root.currentAgent.slice(1)) : ""
+    if (root.currentModel) return name + " · " + root.currentModel
+    return name
   }
 
   function setDraftText(text) {
@@ -78,7 +89,7 @@ Item {
         visible: root.currentAgent !== "" || root.agents.length > 0
         bordered: true
         enabled: root.agents.length > 1
-        text: root.currentAgent ? (root.currentAgent.charAt(0).toUpperCase() + root.currentAgent.slice(1)) : ""
+        text: root.agentModelLabel()
         iconText: root.agents.length > 1 ? "\u{F04E1}" : ""
         foreground: root.foreground
         accent: root.accent
@@ -89,6 +100,25 @@ Item {
         verticalPadding: Style.spacing.xxs
         Accessible.name: root.strings ? root.strings.t("a11y.agentSwitch") : "Agent"
         onClicked: if (root.agents.length > 1) root.switchAgentRequested()
+      }
+
+      Button {
+        id: modelBtn
+        visible: root.currentAgent !== ""
+        bordered: true
+        enabled: !root.modelFixed
+        text: {
+          if (!root.strings) return root.modelChoice
+          return root.strings.t("choice." + (root.modelChoice || "auto"))
+        }
+        foreground: root.foreground
+        accent: root.accent
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        horizontalPadding: Style.spacing.sm
+        verticalPadding: Style.spacing.xxs
+        Accessible.name: root.strings ? root.strings.t("a11y.modelSwitch") : "Model"
+        onClicked: if (!root.modelFixed) root.cycleModelRequested()
       }
 
       Text {
@@ -108,7 +138,7 @@ Item {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         elide: Text.ElideRight
-        width: Math.max(0, parent.width - (agentBtn.visible ? agentBtn.implicitWidth : 0) - Style.space(26))
+        width: Math.max(0, parent.width - (agentBtn.visible ? agentBtn.implicitWidth : 0) - (modelBtn.visible ? modelBtn.implicitWidth : 0) - Style.space(26))
         anchors.verticalCenter: parent.verticalCenter
       }
     }
@@ -171,6 +201,7 @@ Item {
           width: parent.width
           sourceComponent: entryDelegate.entryType === "user" ? userComp
             : entryDelegate.entryType === "step" ? stepComp
+            : entryDelegate.entryType === "notice" ? noticeComp
             : assistantComp
           property string itemKind: entryDelegate.kind
           property string itemDetail: entryDelegate.detail
@@ -241,7 +272,7 @@ Item {
 
     // Multi-line AI composer (hidden while a confirmation is shown)
     BorderSurface {
-      visible: !root.hasConfirmation
+      visible: !root.hasConfirmation && !root.hasProject
       width: parent.width
       height: Math.min(Style.space(120), Math.max(Style.space(38), aiInput.contentHeight + Style.spacing.sm * 2))
       color: Style.controlFill(aiInput.activeFocus, false, root.foreground, root.accent)
@@ -309,6 +340,9 @@ Item {
               event.accepted = true
             } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Tab) {
               if (root.agents.length > 1) root.switchAgentRequested()
+              event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_M) {
+              if (!root.modelFixed) root.cycleModelRequested()
               event.accepted = true
             } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) {
               if (event.isAutoRepeat) {
@@ -419,6 +453,19 @@ Item {
         font.pixelSize: Style.font.caption
         anchors.verticalCenter: parent.verticalCenter
       }
+    }
+  }
+
+  Component {
+    id: noticeComp
+    Text {
+      width: transcriptList.width
+      textFormat: Text.PlainText
+      text: itemText
+      color: root.secondaryText
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.Wrap
     }
   }
 

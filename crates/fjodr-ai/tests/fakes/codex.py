@@ -28,6 +28,32 @@ def load():
     return rows
 
 
+def log_model(text):
+    log = Path(os.getcwd()) / "model.log"
+    with log.open("a") as fh:
+        fh.write(text + "\n")
+
+
+def quota_turn(msg, info):
+    emit({"id": msg.get("id"), "result": {"turn": {"id": "turn-1"}}})
+    emit(
+        {
+            "method": "turn/completed",
+            "params": {
+                "turn": {
+                    "id": "turn-1",
+                    "status": "failed",
+                    "error": {
+                        "message": "limit",
+                        "codexErrorInfo": info,
+                        "resetsAt": 1999999999,
+                    },
+                }
+            },
+        }
+    )
+
+
 def main():
     rows = load()
     pending_approval = None
@@ -42,10 +68,57 @@ def main():
         elif method == "initialized":
             continue
         elif method in ("thread/start", "thread/resume"):
+            model = (msg.get("params") or {}).get("model")
+            log_model(f"{method} {model}")
+            if model in ("no-such-model", "missing"):
+                emit(
+                    {
+                        "id": msg.get("id"),
+                        "error": {
+                            "message": "model not found",
+                            "codexErrorInfo": "modelNotFound",
+                        },
+                    }
+                )
+                continue
             reply = dict(rows[1])
             reply["id"] = msg.get("id")
             emit(reply)
         elif method == "turn/start":
+            params = msg.get("params") or {}
+            log_model(
+                f"turn {params.get('model')} {params.get('effort')}"
+            )
+            prompt = params["input"][0]["text"]
+            if params.get("model") in ("no-such-model", "missing"):
+                emit(
+                    {
+                        "id": msg.get("id"),
+                        "error": {
+                            "message": "model not found",
+                            "codexErrorInfo": "modelNotFound",
+                        },
+                    }
+                )
+                continue
+            if prompt.startswith("QUOTA"):
+                quota_turn(msg, "usageLimitExceeded")
+                continue
+            if prompt.startswith("MARKER_ONLY"):
+                emit({"id": msg.get("id"), "result": {"turn": {"id": "turn-1"}}})
+                text = (
+                    "pong-standard"
+                    if params.get("model") not in (None, "gpt-6-luna")
+                    else "FJODR_NEED_STANDARD"
+                )
+                emit({"method": "item/agentMessage/delta", "params": {"delta": text}})
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "turn-1", "status": "completed"}},
+                    }
+                )
+                continue
             emit({"id": msg.get("id"), "result": {"turn": {"id": "turn-1"}}})
             if MODE == "write":
                 item = {

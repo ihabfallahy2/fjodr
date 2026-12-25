@@ -88,6 +88,81 @@ pub fn interrupt(request_id: &str) -> String {
     .to_string()
 }
 
+pub fn set_model(request_id: &str, model: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {"subtype": "set_model", "model": model}
+    })
+    .to_string()
+}
+
+pub fn init_model(msg: &Value) -> Option<String> {
+    if msg.get("type")?.as_str()? == "system" && msg.get("subtype")?.as_str()? == "init" {
+        return msg.get("model")?.as_str().map(str::to_string);
+    }
+    None
+}
+
+pub fn set_model_result(msg: &Value) -> Option<(String, Result<String, String>)> {
+    if msg.get("type")?.as_str()? != "control_response" {
+        return None;
+    }
+    let response = msg.get("response")?;
+    let id = response.get("request_id")?.as_str()?.to_string();
+    if response.get("subtype").and_then(Value::as_str) == Some("success") {
+        let model = response
+            .pointer("/response/model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Some((id, Ok(model)))
+    } else {
+        let err = response
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| response.pointer("/response/error").and_then(Value::as_str))
+            .unwrap_or("model refused")
+            .to_string();
+        Some((id, Err(err)))
+    }
+}
+
+/// `allowed_warning` is still allowed. Only `rejected` is a usage limit.
+pub fn rate_limit_rejected(msg: &Value) -> Option<Option<String>> {
+    if msg.get("type")?.as_str()? != "rate_limit_event" {
+        return None;
+    }
+    let info = msg.get("rate_limit_info")?;
+    if info.get("status")?.as_str()? != "rejected" {
+        return None;
+    }
+    Some(reset_value(info.get("resetsAt")))
+}
+
+fn reset_value(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+pub fn looks_like_limit(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rate") || lower.contains("limit") || lower.contains("quota")
+}
+
+pub fn looks_like_missing_model(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("model")
+        && (lower.contains("not found")
+            || lower.contains("unknown")
+            || lower.contains("invalid")
+            || lower.contains("does not exist")))
+        || lower.contains("modelnotfound")
+}
+
 pub struct ToolAsk {
     pub kind: StepKind,
     pub detail: String,

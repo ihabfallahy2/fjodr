@@ -1,16 +1,25 @@
 use crate::Options;
+use crate::classify::{self, Kind};
 use crate::claude;
 use crate::codex::{self, FileChanges};
+use crate::models::{self, display_name};
 use crate::policy::{self, Attachment, Ctx, Verdict};
 use crate::process::AgentProcess;
-use fjodr_proto::{Agent, AiState, Confirm, Entry, Event, Step, StepKind, StepStatus};
+use fjodr_proto::{
+    Agent, AiState, Choice, Confirm, Entry, Event, ProjectAnswer, Step, StepKind, StepStatus, Tier,
+};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The light model replies with only this when it cannot answer well.
+pub const STEP_MARKER: &str = "FJODR_NEED_STANDARD";
 
 enum Cmd {
     Open(Option<Agent>),
@@ -23,6 +32,8 @@ enum Cmd {
         request: String,
         allow: bool,
     },
+    Choose(Choice),
+    Project(ProjectAnswer),
     Stop,
     Reset,
     Shutdown,
@@ -45,6 +56,7 @@ struct Live {
     next_rpc: u64,
     files: FileChanges,
     started: bool,
+    light_prompt: bool,
 }
 
 struct State {
@@ -65,6 +77,29 @@ struct State {
     interrupt_seq: u64,
     saved_session: Option<String>,
     saved_thread: Option<String>,
+    choice: Choice,
+    floor: Tier,
+    tier: Tier,
+    model: String,
+    cli_default: bool,
+    pending_project: Option<String>,
+    last_text: String,
+    last_context: Vec<Attachment>,
+    hold: String,
+    holding: bool,
+    stepped: bool,
+    step_started: bool,
+    quota_tried: bool,
+    quota_reset: Option<String>,
+    quota_hit: bool,
+    retry: Option<Retry>,
+}
+
+#[derive(Clone, Copy)]
+enum Retry {
+    StepUp,
+    Quota,
+    DefaultModel,
 }
 
 pub struct Handle {
@@ -78,6 +113,10 @@ struct Shared {
     entries: Vec<Entry>,
     pending: Vec<Confirm>,
     pid: Option<u32>,
+    model: String,
+    tier: Tier,
+    choice: Choice,
+    project: Option<String>,
 }
 
 impl Handle {
@@ -89,6 +128,10 @@ impl Handle {
             entries: Vec::new(),
             pending: Vec::new(),
             pid: None,
+            model: String::new(),
+            tier: Tier::Light,
+            choice: Choice::Auto,
+            project: None,
         }));
         let shared2 = shared.clone();
         let emit: Arc<dyn Fn(Event) + Send + Sync> = Arc::from(emit);
@@ -115,6 +158,12 @@ impl Handle {
     pub fn decide(&self, request: String, allow: bool) {
         let _ = self.tx.send(Cmd::Decide { request, allow });
     }
+    pub fn choose(&self, choice: Choice) {
+        let _ = self.tx.send(Cmd::Choose(choice));
+    }
+    pub fn project(&self, answer: ProjectAnswer) {
+        let _ = self.tx.send(Cmd::Project(answer));
+    }
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
     }
@@ -129,6 +178,10 @@ impl Handle {
             state: s.state,
             entries: s.entries.clone(),
             pending: s.pending.clone(),
+            model: nonempty(&s.model),
+            tier: Some(s.tier),
+            choice: Some(s.choice),
+            project: s.project.clone(),
         })
     }
     pub fn pid(&self) -> Option<u32> {
@@ -148,6 +201,7 @@ fn worker(
     rx: mpsc::Receiver<Cmd>,
     shared: Arc<Mutex<Shared>>,
 ) {
+    let choice = initial_choice(&options);
     let mut st = State {
         options,
         emit,
@@ -166,6 +220,22 @@ fn worker(
         interrupt_seq: 1,
         saved_session: None,
         saved_thread: None,
+        choice,
+        floor: Tier::Light,
+        tier: Tier::Light,
+        model: String::new(),
+        cli_default: false,
+        pending_project: None,
+        last_text: String::new(),
+        last_context: Vec::new(),
+        hold: String::new(),
+        holding: false,
+        stepped: false,
+        step_started: false,
+        quota_tried: false,
+        quota_reset: None,
+        quota_hit: false,
+        retry: None,
     };
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -183,7 +253,22 @@ fn worker(
         pump_agent(&mut st);
         check_timeouts(&mut st);
         next_ask(&mut st);
+        if let Some(retry) = st.retry.take() {
+            apply_retry(&mut st, retry);
+        }
         publish(&st, &shared);
+    }
+}
+
+fn initial_choice(options: &Options) -> Choice {
+    if options
+        .agents
+        .first()
+        .is_some_and(|(a, _)| options.models(*a).is_fixed())
+    {
+        Choice::Fixed
+    } else {
+        Choice::Auto
     }
 }
 
@@ -198,6 +283,7 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
                 reset_conversation(st);
             }
             st.agent = chosen;
+            refresh_choice(st);
             if let Err(e) = ensure_process(st) {
                 fail(st, e);
             } else {
@@ -213,27 +299,41 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
             if st.agent.is_none() {
                 st.agent = st.options.agents.first().map(|a| a.0);
             }
+            refresh_choice(st);
             if omitted {
                 (st.emit)(Event::Error {
                     message: "Attachment unavailable or contains secrets. It was left out.".into(),
                 });
             }
-            if st.working || st.pending.is_some() {
+            if st.working || st.pending.is_some() || st.pending_project.is_some() {
                 st.queue.push_back((text, context));
                 return;
             }
-            start_turn(st, text, context);
+            consider_turn(st, text, context);
         }
         Cmd::Decide { request, allow } => {
             st.last_use = Instant::now();
             pump_agent(st);
             answer(st, &request, allow);
         }
+        Cmd::Choose(choice) => {
+            st.last_use = Instant::now();
+            if st.choice == Choice::Fixed || choice == Choice::Fixed {
+                return;
+            }
+            st.choice = choice;
+            set_state(st, st.ai_state, None);
+        }
+        Cmd::Project(answer) => {
+            st.last_use = Instant::now();
+            answer_project(st, answer);
+        }
         Cmd::Stop => {
             st.last_use = Instant::now();
             deny_all(st);
             interrupt(st);
             st.queue.clear();
+            st.pending_project = None;
             finish_turn(st, true);
         }
         Cmd::Reset => {
@@ -243,10 +343,137 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
     }
 }
 
-fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>) {
-    st.entries.push(Entry::User { text: text.clone() });
+fn refresh_choice(st: &mut State) {
+    if let Some(agent) = st.agent
+        && st.options.models(agent).is_fixed()
+    {
+        st.choice = Choice::Fixed;
+    } else if st.choice == Choice::Fixed {
+        st.choice = Choice::Auto;
+    }
+}
+
+fn consider_turn(st: &mut State, text: String, context: Vec<Attachment>) {
+    let kind = classify::classify(&text, !context.is_empty());
+    if kind == Kind::Project && project_panel(st) {
+        st.pending_project = Some(text.clone());
+        (st.emit)(Event::AiProject { text });
+        set_state(st, AiState::Ready, None);
+        return;
+    }
+    let mut tier = chosen_tier(st, kind);
+    if kind == Kind::Project {
+        tier = tier.max(Tier::Strong);
+    }
+    st.floor = st.floor.max(tier);
+    st.tier = tier;
+    start_turn(st, text, context, false);
+}
+
+fn chosen_tier(st: &State, kind: Kind) -> Tier {
+    if st.choice == Choice::Fixed {
+        return Tier::Standard;
+    }
+    if let Some(tier) = models::choice_tier(st.choice) {
+        return tier;
+    }
+    classify::raise(st.floor, kind)
+}
+
+fn project_panel(st: &State) -> bool {
+    st.options.project_folder.is_some() && st.options.t3.as_ref().is_some_and(|p| p.exists())
+}
+
+fn answer_project(st: &mut State, answer: ProjectAnswer) {
+    let Some(text) = st.pending_project.take() else {
+        return;
+    };
+    match answer {
+        ProjectAnswer::Back => {
+            set_state(st, AiState::Ready, None);
+        }
+        ProjectAnswer::Here => {
+            st.floor = Tier::Strong;
+            st.tier = Tier::Strong;
+            start_turn(st, text, Vec::new(), false);
+        }
+        ProjectAnswer::T3 => {
+            let notice = open_in_t3(st, &text);
+            push_notice(st, notice.0, notice.1);
+            set_state(st, AiState::Ready, None);
+        }
+    }
+}
+
+fn open_in_t3(st: &State, text: &str) -> (&'static str, Vec<String>) {
+    let (Some(t3), Some(folder)) = (&st.options.t3, &st.options.project_folder) else {
+        return ("project.failed", vec!["T3 Code is not available".into()]);
+    };
+    match run_t3(t3, folder, text) {
+        Ok(id) => ("project.opened", vec![id]),
+        Err(e) => ("project.failed", vec![e]),
+    }
+}
+
+fn run_t3(t3: &Path, folder: &Path, text: &str) -> Result<String, String> {
+    let mut child = Command::new(t3)
+        .args(["thread", "start"])
+        .arg(folder)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(if err.trim().is_empty() {
+            "t3 thread start failed".into()
+        } else {
+            err.trim().to_string()
+        });
+    }
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let app = Command::new(t3)
+        .args(["app"])
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !app.success() {
+        return Err("t3 app failed".into());
+    }
+    Ok(id)
+}
+
+fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume: bool) {
+    if !resume {
+        st.entries.push(Entry::User { text: text.clone() });
+        st.stepped = false;
+        st.quota_tried = false;
+        st.cli_default = false;
+    }
     st.assistant.clear();
+    st.hold.clear();
+    st.holding = st.tier == Tier::Light && st.choice != Choice::Fixed && !st.stepped;
+    st.step_started = false;
+    st.quota_reset = None;
+    st.quota_hit = false;
+    st.last_text = text.clone();
+    st.last_context = context.clone();
     if let Err(e) = ensure_process(st) {
+        fail(st, e);
+        return;
+    }
+    if let Err(e) = prepare_model(st) {
         fail(st, e);
         return;
     }
@@ -262,6 +489,11 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>) {
     });
     st.attached = context;
     let mut prompt = text;
+    if st.holding {
+        prompt.push_str(
+            "\n\nIf you cannot answer this well, reply with only FJODR_NEED_STANDARD and nothing else.",
+        );
+    }
     if !st.attached.is_empty() {
         prompt.push_str("\n\nAttached files:\n");
         for p in &st.attached {
@@ -271,9 +503,16 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>) {
     }
     set_state(st, AiState::Working, None);
     st.working = true;
-    let send_result = match st.live.as_mut() {
+    let send_result = write_prompt(st, &prompt);
+    if let Err(e) = send_result {
+        fail(st, format!("Could not send to the agent: {e}"));
+    }
+}
+
+fn write_prompt(st: &mut State, prompt: &str) -> std::io::Result<()> {
+    match st.live.as_mut() {
         Some(live) if live.agent == Agent::Claude => {
-            live.proc.write_line(&claude::user_message(&prompt))
+            live.proc.write_line(&claude::user_message(prompt))
         }
         Some(live) if live.agent == Agent::Codex => {
             if live.thread.is_none() {
@@ -282,20 +521,107 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>) {
                 let id = live.next_rpc;
                 live.next_rpc += 1;
                 let thread = live.thread.clone().unwrap();
+                let model = if st.cli_default {
+                    None
+                } else {
+                    Some(st.model.as_str())
+                };
+                let effort = if st.cli_default {
+                    None
+                } else {
+                    Some(models::effort_for(st.tier))
+                };
                 live.proc
-                    .write_line(&codex::turn_start(id, &thread, &prompt))
+                    .write_line(&codex::turn_start(id, &thread, prompt, model, effort))
             }
         }
         _ => Err(std::io::Error::other("no agent")),
-    };
-    if let Err(e) = send_result {
-        fail(st, format!("Could not send to the agent: {e}"));
     }
 }
 
-fn ensure_process(st: &mut State) -> Result<(), String> {
-    if st.live.is_some() {
+fn prepare_model(st: &mut State) -> Result<(), String> {
+    let agent = st
+        .agent
+        .ok_or_else(|| "No agent is configured".to_string())?;
+    if st.cli_default {
+        st.model.clear();
         return Ok(());
+    }
+    let name = st.options.models(agent).name(st.tier).to_string();
+    st.model = name.clone();
+    if st.live.as_ref().is_some_and(|l| l.agent == Agent::Claude) {
+        set_claude_model(st, &name)?;
+    }
+    Ok(())
+}
+
+fn set_claude_model(st: &mut State, model: &str) -> Result<(), String> {
+    let id = format!("m{}", st.req_seq);
+    st.req_seq += 1;
+    {
+        let live = st.live.as_mut().ok_or("Claude stopped")?;
+        live.proc
+            .write_line(&claude::set_model(&id, model))
+            .map_err(|e| e.to_string())?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let line = {
+            let live = st.live.as_mut().ok_or("Claude stopped")?;
+            match live.proc.lines.recv_timeout(Duration::from_millis(200)) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err("Claude crashed".into()),
+            }
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(full) = claude::init_model(&msg) {
+            st.model = full;
+        }
+        if let Some((rid, result)) = claude::set_model_result(&msg)
+            && rid == id
+        {
+            match result {
+                Ok(full) => {
+                    if !full.is_empty() {
+                        st.model = full;
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if claude::looks_like_missing_model(&err) || !err.is_empty() {
+                        notice_default(st, model);
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        handle_msg(st, msg);
+    }
+    notice_default(st, model);
+    Ok(())
+}
+
+fn notice_default(st: &mut State, wanted: &str) {
+    st.cli_default = true;
+    st.model.clear();
+    push_notice(st, "model.default", vec![wanted.to_string()]);
+}
+
+fn ensure_process(st: &mut State) -> Result<(), String> {
+    let want_light = st.tier == Tier::Light && st.choice != Choice::Fixed;
+    if let Some(live) = &st.live {
+        if live.light_prompt == want_light {
+            return Ok(());
+        }
+        let session = live.session.clone();
+        let thread = live.thread.clone();
+        stop_live(st);
+        st.saved_session = session.or(st.saved_session.clone());
+        st.saved_thread = thread.or(st.saved_thread.clone());
     }
     let agent = st
         .agent
@@ -312,11 +638,16 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
     }
     ensure_workdir(&st.options.workdir).map_err(|e| e.to_string())?;
     set_state(st, AiState::Starting, None);
-    let instructions = instructions();
+    let instructions = instructions(want_light);
+    let start_model = if st.cli_default {
+        None
+    } else {
+        Some(st.options.models(agent).name(st.tier).to_string())
+    };
     match agent {
         Agent::Claude => {
             let args = claude::args(
-                st.options.claude_model.as_deref(),
+                start_model.as_deref(),
                 st.saved_session.as_deref(),
                 instructions,
             );
@@ -334,6 +665,7 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
                 next_rpc: 1,
                 files: FileChanges::default(),
                 started: true,
+                light_prompt: want_light,
             });
         }
         Agent::Codex => {
@@ -351,14 +683,15 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
                 next_rpc: 2,
                 files: FileChanges::default(),
                 started: false,
+                light_prompt: want_light,
             });
-            wait_codex_ready(st, instructions)?;
+            wait_codex_ready(st, instructions, start_model.as_deref())?;
         }
     }
     Ok(())
 }
 
-fn wait_codex_ready(st: &mut State, instructions: &str) -> Result<(), String> {
+fn wait_codex_ready(st: &mut State, instructions: &str, model: Option<&str>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut initialized = false;
     while Instant::now() < deadline {
@@ -382,20 +715,9 @@ fn wait_codex_ready(st: &mut State, instructions: &str) -> Result<(), String> {
                 let id = live.next_rpc;
                 live.next_rpc += 1;
                 let start = if let Some(thread) = live.thread.clone() {
-                    codex::thread_resume(
-                        id,
-                        &thread,
-                        &st.options.workdir,
-                        st.options.codex_model.as_deref(),
-                        instructions,
-                    )
+                    codex::thread_resume(id, &thread, &st.options.workdir, model, instructions)
                 } else {
-                    codex::thread_start(
-                        id,
-                        &st.options.workdir,
-                        st.options.codex_model.as_deref(),
-                        instructions,
-                    )
+                    codex::thread_start(id, &st.options.workdir, model, instructions)
                 };
                 live.proc.write_line(&start).map_err(|e| e.to_string())?;
                 initialized = true;
@@ -410,11 +732,35 @@ fn wait_codex_ready(st: &mut State, instructions: &str) -> Result<(), String> {
                 return Ok(());
             }
             if msg.get("error").is_some() {
+                let info = msg
+                    .pointer("/error/codexErrorInfo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if codex::is_missing_model(info) {
+                    if let Some(wanted) = model {
+                        notice_default(st, wanted);
+                    }
+                    return wait_codex_ready_default(st, instructions);
+                }
                 return Err(codex::classify_error(&msg["error"].to_string()));
             }
         }
     }
     Err("Codex did not start".into())
+}
+
+fn wait_codex_ready_default(st: &mut State, instructions: &str) -> Result<(), String> {
+    if let Some(live) = st.live.as_mut() {
+        let id = live.next_rpc;
+        live.next_rpc += 1;
+        let start = if let Some(thread) = live.thread.clone() {
+            codex::thread_resume(id, &thread, &st.options.workdir, None, instructions)
+        } else {
+            codex::thread_start(id, &st.options.workdir, None, instructions)
+        };
+        live.proc.write_line(&start).map_err(|e| e.to_string())?;
+    }
+    wait_codex_ready(st, instructions, None)
 }
 
 fn pump_agent(st: &mut State) {
@@ -460,6 +806,14 @@ fn handle_claude(st: &mut State, msg: Value) {
         withdraw(st, "request_id", &msg["request_id"]);
         return;
     }
+    if let Some(reset) = claude::rate_limit_rejected(&msg) {
+        st.quota_reset = reset.or(st.quota_reset.clone());
+        st.quota_hit = true;
+        return;
+    }
+    if let Some(full) = claude::init_model(&msg) {
+        st.model = full;
+    }
     if msg["type"] == "control_request" && st.pending.is_some() {
         st.waiting.push_back(msg);
         return;
@@ -477,18 +831,24 @@ fn handle_claude(st: &mut State, msg: Value) {
         on_ask(st, msg, ask.kind, ask.detail, ask.op);
         return;
     }
-    if msg.get("type").and_then(Value::as_str) == Some("control_request") {
-        // Unknown control request: refuse.
-        if let Some(id) = msg.get("request_id").and_then(Value::as_str)
-            && let Some(live) = st.live.as_mut()
-        {
-            let _ = live.proc.write_line(&claude::control_response(id, false));
-        }
+    if msg.get("type").and_then(Value::as_str) == Some("control_request")
+        && let Some(id) = msg.get("request_id").and_then(Value::as_str)
+        && let Some(live) = st.live.as_mut()
+    {
+        let _ = live.proc.write_line(&claude::control_response(id, false));
     }
     if let Some(done) = claude::result_done(&msg) {
         match done {
             Ok(()) => finish_turn(st, false),
-            Err(e) => fail(st, e),
+            Err(e) => {
+                if st.quota_hit || claude::looks_like_limit(&e) {
+                    st.retry = Some(Retry::Quota);
+                } else if claude::looks_like_missing_model(&e) && !st.cli_default {
+                    st.retry = Some(Retry::DefaultModel);
+                } else {
+                    fail(st, e);
+                }
+            }
         }
     }
 }
@@ -496,6 +856,21 @@ fn handle_claude(st: &mut State, msg: Value) {
 fn handle_codex(st: &mut State, msg: Value) {
     if let Some(live) = st.live.as_mut() {
         live.files.remember(&msg);
+    }
+    if let Some((_, text, info)) = codex::rpc_error(&msg) {
+        let info = info.unwrap_or_default();
+        if codex::is_usage_limit(&info) {
+            st.quota_reset = codex::reset_hint(&msg);
+            st.quota_hit = true;
+            st.retry = Some(Retry::Quota);
+            return;
+        }
+        if codex::is_missing_model(&info) && !st.cli_default {
+            st.retry = Some(Retry::DefaultModel);
+            return;
+        }
+        fail(st, codex::classify_error(&text));
+        return;
     }
     if let Some(tid) = codex::turn_id_from_start(&msg)
         && let Some(live) = st.live.as_mut()
@@ -529,9 +904,27 @@ fn handle_codex(st: &mut State, msg: Value) {
         on_ask(st, msg, ask.kind, ask.detail, ask.op);
         return;
     }
+    if let Some(info) = codex::error_info(&msg) {
+        if codex::is_usage_limit(&info) {
+            st.quota_reset = codex::reset_hint(&msg);
+            st.quota_hit = true;
+            st.retry = Some(Retry::Quota);
+            return;
+        }
+        if codex::is_missing_model(&info) && !st.cli_default {
+            st.retry = Some(Retry::DefaultModel);
+            return;
+        }
+    }
     if let Some(done) = codex::turn_done(&msg) {
         match done {
-            Ok(()) => finish_turn(st, false),
+            Ok(()) => {
+                if st.quota_hit {
+                    st.retry = Some(Retry::Quota);
+                } else {
+                    finish_turn(st, false);
+                }
+            }
             Err(e) => fail(st, e),
         }
     }
@@ -542,6 +935,8 @@ fn on_ask(st: &mut State, proposal: Value, kind: StepKind, detail: String, op: p
         reply_ask(st, &proposal, false);
         return;
     }
+    st.step_started = true;
+    release_hold(st);
     let ctx = Ctx {
         home: home_dir(),
         workdir: st.options.workdir.clone(),
@@ -624,7 +1019,6 @@ fn answer(st: &mut State, request: &str, allow: bool) {
         st.pending = Some(pending);
         return;
     }
-    // Approve exactly the input that was shown.
     let allow = allow
         && pending.since.elapsed() < Duration::from_secs(st.options.confirm_timeout.max(1))
         && unchanged(st, &pending);
@@ -654,7 +1048,6 @@ fn set_step(st: &mut State, id: &str, status: StepStatus) {
     }
 }
 
-/// The agents do not report each approved step, so the end of the turn settles them.
 fn settle_steps(st: &mut State, status: StepStatus) {
     let running: Vec<String> = st
         .entries
@@ -684,7 +1077,6 @@ fn reply_ask(st: &mut State, msg: &Value, allow: bool) {
     }
 }
 
-/// The agent took a request back: nobody may answer it any more.
 fn withdraw(st: &mut State, key: &str, id: &Value) {
     st.waiting.retain(|msg| &msg[key] != id);
     if st.pending.as_ref().is_some_and(|p| &p.proposal[key] == id) {
@@ -692,7 +1084,6 @@ fn withdraw(st: &mut State, key: &str, id: &Value) {
     }
 }
 
-/// Requests that arrived while another one was on screen are shown one by one.
 fn next_ask(st: &mut State) {
     while st.pending.is_none()
         && let Some(msg) = st.waiting.pop_front()
@@ -719,6 +1110,39 @@ fn deny_pending(st: &mut State) {
 }
 
 fn push_text(st: &mut State, delta: &str) {
+    if st.holding {
+        st.hold.push_str(delta);
+        let trimmed = st.hold.trim();
+        if trimmed == STEP_MARKER {
+            return;
+        }
+        if STEP_MARKER.starts_with(trimmed) && !trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with(STEP_MARKER) && trimmed[STEP_MARKER.len()..].trim().is_empty() {
+            return;
+        }
+        release_hold(st);
+        return;
+    }
+    emit_text(st, delta);
+}
+
+fn release_hold(st: &mut State) {
+    if !st.holding && st.hold.is_empty() {
+        return;
+    }
+    st.holding = false;
+    let held = std::mem::take(&mut st.hold);
+    if held.trim() == STEP_MARKER {
+        return;
+    }
+    if !held.is_empty() {
+        emit_text(st, &held);
+    }
+}
+
+fn emit_text(st: &mut State, delta: &str) {
     st.assistant.push_str(delta);
     (st.emit)(Event::AiText {
         delta: delta.to_string(),
@@ -729,6 +1153,25 @@ fn finish_turn(st: &mut State, stopped: bool) {
     deny_pending(st);
     if !st.working && st.ai_state != AiState::Waiting {
         return;
+    }
+    if st.quota_hit {
+        st.retry = Some(Retry::Quota);
+        st.working = false;
+        return;
+    }
+    if st.holding {
+        let marker = st.hold.trim() == STEP_MARKER;
+        if marker && !stopped && !st.step_started && !st.stepped && st.tier == Tier::Light {
+            st.hold.clear();
+            st.holding = false;
+            st.retry = Some(Retry::StepUp);
+            st.working = false;
+            return;
+        }
+        release_hold(st);
+    }
+    if st.assistant.trim() == STEP_MARKER {
+        st.assistant.clear();
     }
     if !st.assistant.is_empty() {
         st.entries.push(Entry::Assistant {
@@ -744,9 +1187,83 @@ fn finish_turn(st: &mut State, stopped: bool) {
     settle_steps(st, status);
     (st.emit)(Event::AiDone { stopped });
     set_state(st, AiState::Ready, None);
-    if let Some((text, context)) = st.queue.pop_front() {
-        start_turn(st, text, context);
+    if st.pending_project.is_none()
+        && let Some((text, context)) = st.queue.pop_front()
+    {
+        consider_turn(st, text, context);
     }
+}
+
+fn apply_retry(st: &mut State, retry: Retry) {
+    match retry {
+        Retry::StepUp => {
+            st.stepped = true;
+            st.tier = Tier::Standard;
+            st.floor = st.floor.max(Tier::Standard);
+            let text = st.last_text.clone();
+            let context = st.last_context.clone();
+            start_turn(st, text, context, true);
+        }
+        Retry::DefaultModel => {
+            let wanted = st.model.clone();
+            notice_default(st, &wanted);
+            st.assistant.clear();
+            st.hold.clear();
+            let text = st.last_text.clone();
+            let context = st.last_context.clone();
+            start_turn(st, text, context, true);
+        }
+        Retry::Quota => handle_quota(st),
+    }
+}
+
+fn handle_quota(st: &mut State) {
+    deny_all(st);
+    st.working = false;
+    st.assistant.clear();
+    st.hold.clear();
+    st.holding = false;
+    let current = st.agent.unwrap_or(Agent::Claude);
+    let other = match current {
+        Agent::Claude => Agent::Codex,
+        Agent::Codex => Agent::Claude,
+    };
+    let other_installed = st
+        .options
+        .agents
+        .iter()
+        .any(|(a, p)| *a == other && p.exists());
+    let attached = !st.last_context.is_empty();
+    if st.step_started || st.quota_tried || attached || !other_installed {
+        if attached {
+            push_notice(st, "quota.attached", vec![agent_name(current).into()]);
+        } else if st.step_started {
+            push_notice(st, "quota.limit", vec![agent_name(current).into()]);
+        } else {
+            let mut values = Vec::new();
+            if let Some(reset) = st.quota_reset.clone() {
+                values.push(reset);
+            }
+            push_notice(st, "quota.both", values);
+        }
+        (st.emit)(Event::AiDone { stopped: false });
+        set_state(st, AiState::Ready, None);
+        return;
+    }
+    st.quota_tried = true;
+    push_notice(
+        st,
+        "quota.switch",
+        vec![agent_name(current).into(), agent_name(other).into()],
+    );
+    stop_live(st);
+    st.saved_session = None;
+    st.saved_thread = None;
+    st.agent = Some(other);
+    refresh_choice(st);
+    let text = st.last_text.clone();
+    let context = st.last_context.clone();
+    start_turn(st, text, context, true);
 }
 
 fn interrupt(st: &mut State) {
@@ -782,7 +1299,6 @@ fn check_timeouts(st: &mut State) {
         && st.pending.is_none()
         && st.last_use.elapsed() >= Duration::from_secs(st.options.idle_timeout.max(1))
     {
-        // Keep session/thread ids so the next message can resume.
         let session = st.live.as_ref().and_then(|l| l.session.clone());
         let thread = st.live.as_ref().and_then(|l| l.thread.clone());
         stop_live(st);
@@ -802,7 +1318,29 @@ fn reset_conversation(st: &mut State) {
     st.attached.clear();
     st.saved_session = None;
     st.saved_thread = None;
+    st.floor = Tier::Light;
+    st.tier = Tier::Light;
+    st.model.clear();
+    st.cli_default = false;
+    st.pending_project = None;
+    st.hold.clear();
+    st.holding = false;
+    st.stepped = false;
+    st.step_started = false;
+    st.quota_tried = false;
+    st.quota_hit = false;
+    st.retry = None;
+    refresh_choice_reset(st);
     set_state(st, AiState::Idle, None);
+}
+
+fn refresh_choice_reset(st: &mut State) {
+    st.choice = initial_choice(&st.options);
+    if let Some(agent) = st.agent
+        && st.options.models(agent).is_fixed()
+    {
+        st.choice = Choice::Fixed;
+    }
 }
 
 fn stop_live(st: &mut State) {
@@ -826,7 +1364,18 @@ fn set_state(st: &mut State, state: AiState, error: Option<String>) {
         state,
         agent: st.agent,
         error,
+        model: shown_model(st),
+        tier: Some(st.tier),
+        choice: Some(st.choice),
     });
+}
+
+fn shown_model(st: &State) -> Option<String> {
+    if st.cli_default || st.model.is_empty() {
+        None
+    } else {
+        Some(display_name(&st.model))
+    }
 }
 
 fn publish(st: &State, shared: &Arc<Mutex<Shared>>) {
@@ -836,7 +1385,22 @@ fn publish(st: &State, shared: &Arc<Mutex<Shared>>) {
         s.entries = st.entries.clone();
         s.pending = st.pending.iter().map(|p| p.confirm.clone()).collect();
         s.pid = st.live.as_ref().map(|l| l.proc.pid());
+        s.model = shown_model(st).unwrap_or_default();
+        s.tier = st.tier;
+        s.choice = st.choice;
+        s.project = st.pending_project.clone();
     }
+}
+
+fn push_notice(st: &mut State, code: &str, values: Vec<String>) {
+    st.entries.push(Entry::Notice {
+        code: code.into(),
+        values: values.clone(),
+    });
+    (st.emit)(Event::AiNotice {
+        code: code.into(),
+        values,
+    });
 }
 
 fn missing_tool(agent: Agent) -> String {
@@ -866,16 +1430,34 @@ fn ensure_workdir(path: &PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
-fn instructions() -> &'static str {
-    "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
+fn nonempty(s: &str) -> Option<String> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn instructions(light: bool) -> &'static str {
+    if light {
+        "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
+You have no terminal, so use run0 instead of sudo. Follow the Omarchy skill files if they are present. \
+You may prepare a purchase but never place an order or pay. \
+You cannot search the user's files. The user can attach results from the bar. \
+Do not open secrets such as keys, tokens, credential files or .env files. \
+If you cannot answer well, reply with only FJODR_NEED_STANDARD and nothing else."
+    } else {
+        "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
 You have no terminal, so use run0 instead of sudo. Follow the Omarchy skill files if they are present. \
 You may prepare a purchase but never place an order or pay. \
 You cannot search the user's files. The user can attach results from the bar. \
 Do not open secrets such as keys, tokens, credential files or .env files."
+    }
 }
 
 #[test]
 fn no_search_instructions() {
-    assert!(!instructions().contains("fjodr find"));
-    assert!(instructions().contains("attach results from the bar"));
+    assert!(!instructions(false).contains("fjodr find"));
+    assert!(instructions(false).contains("attach results from the bar"));
+    assert!(instructions(true).contains(STEP_MARKER));
 }

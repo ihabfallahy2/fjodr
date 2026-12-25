@@ -61,11 +61,15 @@ BorderSurface {
   property var pendingConfirms: []
   property var attachedFile: null
   property bool aiOpenedOnService: false
+  property string currentModel: ""
+  property string modelChoice: "auto"
+  property string pendingProject: ""
 
   readonly property var activeConfirm: pendingConfirms.length > 0 ? pendingConfirms[0] : null
+  readonly property bool modelFixed: modelChoice === "fixed"
   // When the last question or answer happened. 0 for a conversation from an earlier shell.
   property double lastAiActivity: 0
-  readonly property bool hasUnfinishedAi: aiState === "working" || aiState === "waiting" || aiState === "starting" || pendingConfirms.length > 0
+  readonly property bool hasUnfinishedAi: aiState === "working" || aiState === "waiting" || aiState === "starting" || pendingConfirms.length > 0 || pendingProject !== ""
 
   width: root.maxCardWidth
   height: Math.min(
@@ -103,6 +107,7 @@ BorderSurface {
       root.mode = "ai"
       Qt.callLater(function() {
         if (root.activeConfirm) confirmPanel.restartGuard()
+        else if (root.pendingProject) projectPanel.restartGuard()
         else aiConv.focusInput()
       })
     } else {
@@ -289,8 +294,44 @@ BorderSurface {
     deltaFlushTimer.stop()
     aiEntriesModel.clear()
     root.pendingConfirms = []
+    root.pendingProject = ""
     root.aiError = ""
+    root.modelChoice = "auto"
+    root.currentModel = ""
     root.sendJson({ op: "ai.new" })
+  }
+
+  function cycleModel() {
+    if (root.modelFixed) return
+    var next = Logic.nextChoice(root.modelChoice || "auto")
+    root.modelChoice = next
+    sendJson({ op: "ai.choose", choice: next })
+  }
+
+  function applyRouting(ev) {
+    if (ev.model) root.currentModel = ev.model
+    if (ev.choice) root.modelChoice = ev.choice
+  }
+
+  function showNotice(code, values) {
+    var key = code
+    var vals = values || []
+    if (code === "quota.both" && vals.length > 0) key = "quota.both.reset"
+    root.pushAiEntry("notice", "", code || "", "", "", Logic.noticeText(strings, key, vals))
+  }
+
+  function answerProject(answer) {
+    if (!root.pendingProject) return
+    var text = root.pendingProject
+    if (!root.sendJson({ op: "ai.project", answer: answer })) return
+    root.pendingProject = ""
+    if (answer === "here") {
+      root.lastAiActivity = Date.now()
+      root.pushAiEntry("user", "", "", "", "", text)
+    } else if (answer === "back") {
+      aiConv.setDraftText(text)
+    }
+    Qt.callLater(function() { aiConv.focusInput() })
   }
 
   function enterAiMode(initialText, sendNow, fileToAttach) {
@@ -426,8 +467,11 @@ BorderSurface {
       // If there is one, its snapshot comes right after this message.
       root.pendingAiDelta = ""
       root.pendingConfirms = []
+      root.pendingProject = ""
       root.aiState = "idle"
       root.aiError = ""
+      root.currentModel = ""
+      root.modelChoice = "auto"
       aiEntriesModel.clear()
       if (ev.agent) root.currentAgent = ev.agent
       else if (ev.agents.length > 0) root.currentAgent = ev.agents[0]
@@ -461,19 +505,27 @@ BorderSurface {
       root.aiState = ev.state
       if (ev.agent) root.currentAgent = ev.agent
       root.aiError = ev.error || ""
+      root.applyRouting(ev)
     } else if (ev.ev === "ai.snapshot") {
       root.pendingAiDelta = ""
       deltaFlushTimer.stop()
       if (ev.agent) root.currentAgent = ev.agent
       root.aiState = ev.state
+      root.applyRouting(ev)
       aiEntriesModel.clear()
       for (var s = 0; s < ev.entries.length; s++) {
         var en = ev.entries[s]
         if (en.type === "step") root.pushAiEntry("step", en.id, en.kind, en.detail, en.status, "")
+        else if (en.type === "notice") root.showNotice(en.code, en.values)
         else root.pushAiEntry(en.type, "", "", "", "", en.text)
       }
       root.pendingConfirms = ev.pending
+      root.pendingProject = ev.project || ""
+      if (root.pendingProject) aiConv.setDraftText(root.pendingProject)
       root.aiOpenedOnService = true
+      if (root.opened && root.mode === "ai" && root.pendingProject) {
+        Qt.callLater(function() { projectPanel.restartGuard() })
+      }
     } else if (ev.ev === "ai.text") {
       root.appendAssistantDelta(ev.delta)
     } else if (ev.ev === "ai.step") {
@@ -499,6 +551,19 @@ BorderSurface {
       root.flushAiDelta()
       root.aiState = "ready"
       root.lastAiActivity = Date.now()
+    } else if (ev.ev === "ai.notice") {
+      root.showNotice(ev.code, ev.values)
+    } else if (ev.ev === "ai.project") {
+      root.flushAiDelta()
+      // The service did not take the message: drop the optimistic user row and keep the text.
+      if (aiEntriesModel.count > 0 && aiEntriesModel.get(aiEntriesModel.count - 1).entryType === "user") {
+        aiEntriesModel.remove(aiEntriesModel.count - 1)
+      }
+      root.pendingProject = ev.text
+      aiConv.setDraftText(ev.text)
+      if (root.opened && root.mode === "ai") {
+        Qt.callLater(function() { projectPanel.restartGuard() })
+      }
     }
   }
 
@@ -1013,6 +1078,10 @@ BorderSurface {
       agents: root.agents
       attachedFile: root.attachedFile
       hasConfirmation: root.activeConfirm !== null
+      hasProject: root.pendingProject !== ""
+      currentModel: root.currentModel
+      modelChoice: root.modelChoice
+      modelFixed: root.modelFixed
       foreground: root.foreground
       accent: root.accent
       urgent: root.urgent
@@ -1026,11 +1095,26 @@ BorderSurface {
         root.newConversation()
       }
       onSwitchAgentRequested: { root.switchAgent() }
+      onCycleModelRequested: { root.cycleModel() }
       onDetachFileRequested: { root.attachedFile = null }
       onBackToSearchRequested: {
         root.mode = "search"
         Qt.callLater(function() { searchInput.forceActiveFocus() })
       }
+    }
+
+    ProjectPanel {
+      id: projectPanel
+      visible: root.mode === "ai" && root.pendingProject !== "" && root.activeConfirm === null
+      width: parent.width
+      projectText: root.pendingProject
+      strings: strings
+      foreground: root.foreground
+      accent: root.accent
+      secondaryText: root.secondaryText
+      fontFamily: root.fontFamily
+      onDecided: function(answer) { root.answerProject(answer) }
+      onDismissed: { root.answerProject("back") }
     }
 
     // CONFIRMATION PANEL (one at a time)
@@ -1066,7 +1150,9 @@ BorderSurface {
       textFormat: Text.PlainText
       text: {
         if (root.mode === "ai") {
-          return root.activeConfirm ? strings.t("hints.confirm") : strings.t("hints.ai")
+          if (root.activeConfirm) return strings.t("hints.confirm")
+          if (root.pendingProject) return strings.t("hints.project")
+          return strings.t("hints.ai")
         }
         return root.buildSearchFooterHints()
       }

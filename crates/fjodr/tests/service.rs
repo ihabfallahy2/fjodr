@@ -211,6 +211,8 @@ fn hostile_and_slow_clients() {
     for v in [
         json!({"op":"ai.send","text":"hello"}),
         json!({"op":"ai.decide","request":"x","allow":true}),
+        json!({"op":"ai.project","answer":"t3"}),
+        json!({"op":"ai.choose","choice":"light"}),
     ] {
         assert_eq!(c.ask(v)["message"], "untrusted agent peer");
     }
@@ -325,6 +327,8 @@ fn agent_has_no_socket_operations_even_with_bar_override() {
         json!({"op":"ai.new"}),
         json!({"op":"ai.send","text":"fake"}),
         json!({"op":"ai.decide","request":"fake","allow":true}),
+        json!({"op":"ai.project","answer":"here"}),
+        json!({"op":"ai.choose","choice":"strong"}),
     ] {
         assert_eq!(t.connect().ask(req)["message"], "untrusted agent peer");
     }
