@@ -42,6 +42,7 @@ dependencies = [
  "fjodr-proto",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

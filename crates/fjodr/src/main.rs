@@ -1,3 +1,4 @@
+mod desktop;
 mod policy;
 
 use std::{env, path::Path, process::ExitCode};
