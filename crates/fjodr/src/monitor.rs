@@ -12,7 +12,6 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{fs::MetadataExt, net::UnixDatagram, process::CommandExt},
     },
-    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, RwLock, mpsc},
     thread,
@@ -181,30 +180,30 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
             {
                 scan = None
             }
-            if scan.is_none() && !vs.iter().any(|v| v.busy) {
-                if let Some(v) = vs
+            if scan.is_none()
+                && !vs.iter().any(|v| v.busy)
+                && let Some(v) = vs
                     .iter_mut()
                     .filter(|v| !v.opening && v.due.is_some())
                     .min_by_key(|v| v.due)
-                {
-                    let left = v.due.unwrap().saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        v.due = None;
-                        v.changes.clear();
-                        match start(v) {
-                            Ok(child) => {
-                                scan = Some(child);
-                                v.busy = true
-                            }
-                            Err(e) => {
-                                eprintln!("scan launch failed: {e}");
-                                failure(v);
-                                continue;
-                            }
+            {
+                let left = v.due.unwrap().saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    v.due = None;
+                    v.changes.clear();
+                    match start(v) {
+                        Ok(child) => {
+                            scan = Some(child);
+                            v.busy = true
                         }
-                    } else {
-                        timeout = left.as_millis().max(1) as i32
+                        Err(e) => {
+                            eprintln!("scan launch failed: {e}");
+                            failure(v);
+                            continue;
+                        }
                     }
+                } else {
+                    timeout = left.as_millis().max(1) as i32
                 }
             }
         }
