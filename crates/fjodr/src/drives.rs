@@ -16,6 +16,29 @@ pub struct Mount {
     pub id: String,
     pub instance: String,
 }
+/// Several threads help a lot on solid state drives and make a spinning one slower.
+pub fn scan_threads(root: &Path) -> usize {
+    let spinning = || {
+        let info = fs::read("/proc/self/mountinfo").ok()?;
+        let source = info.split(|b| *b == b'\n').rev().find_map(|line| {
+            let mut fields = line.split(|b| *b == b' ');
+            let mounted = fields.nth(4).is_some_and(|p| path(p) == root);
+            let source = fields.skip_while(|f| *f != b"-").nth(2)?;
+            mounted.then(|| path(source))
+        })?;
+        let device = fs::canonicalize(source).ok()?;
+        let sys = fs::canonicalize(Path::new("/sys/class/block").join(device.file_name()?)).ok()?;
+        // A partition has no queue of its own.
+        [sys.as_path(), sys.parent()?]
+            .iter()
+            .find_map(|p| fs::read_to_string(p.join("queue/rotational")).ok())
+            .map(|s| s.trim() == "1")
+    };
+    if spinning().unwrap_or(true) {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 6))
+}
 pub fn hash(key: impl Hash) -> String {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);

@@ -58,6 +58,7 @@ name = "fjodr-ai"
 version = "0.1.0"
 dependencies = [
  "fjodr-proto",
+ "libc",
  "serde",
  "serde_json",
 ]

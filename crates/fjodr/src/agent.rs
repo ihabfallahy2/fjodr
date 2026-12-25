@@ -98,9 +98,12 @@ trait Backend: Send + Sync {
     fn snapshot(&self) -> Option<Event>;
     fn handle(&self, r: Request, paths: Vec<PathBuf>) -> Result<(), String>;
 }
-#[cfg(feature = "agent-runtime")]
 impl Backend for fjodr_ai::Conversation {
     fn pid(&self) -> Option<u32> {
+        #[cfg(debug_assertions)]
+        if let Ok(value) = env::var("FJODR_TEST_AGENT_PID") {
+            return value.parse().ok();
+        }
         self.pid()
     }
     fn snapshot(&self) -> Option<Event> {
@@ -116,24 +119,6 @@ impl Backend for fjodr_ai::Conversation {
             _ => unreachable!(),
         }
         Ok(())
-    }
-}
-#[cfg(not(feature = "agent-runtime"))]
-struct Unavailable;
-#[cfg(not(feature = "agent-runtime"))]
-impl Backend for Unavailable {
-    fn pid(&self) -> Option<u32> {
-        #[cfg(debug_assertions)]
-        if let Ok(value) = env::var("FJODR_TEST_AGENT_PID") {
-            return value.parse().ok();
-        }
-        None
-    }
-    fn snapshot(&self) -> Option<Event> {
-        None
-    }
-    fn handle(&self, _: Request, _: Vec<PathBuf>) -> Result<(), String> {
-        Err("agent runtime unavailable".into())
     }
 }
 type Runtime = (Config, Arc<dyn Backend>);
@@ -163,18 +148,12 @@ impl Hub {
             let _ = b.handle(Request::AiNew, vec![]);
         }
         let (tx, rx) = mpsc::channel();
-        #[cfg(feature = "agent-runtime")]
         let backend: Arc<dyn Backend> = Arc::new(fjodr_ai::Conversation::new(
             options(&cat.home, &config),
             Box::new(move |event| {
                 let _ = tx.send(event);
             }),
         ));
-        #[cfg(not(feature = "agent-runtime"))]
-        let backend: Arc<dyn Backend> = {
-            drop(tx);
-            Arc::new(Unavailable)
-        };
         let weak = Arc::downgrade(&backend);
         let hub = Arc::downgrade(self);
         thread::spawn(move || {

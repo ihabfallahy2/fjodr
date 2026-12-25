@@ -7,6 +7,7 @@ use crate::{
 };
 use fjodr_index::Index;
 use std::{
+    cmp::Reverse,
     fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -191,12 +192,22 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
             {
                 scan = None
             }
+            let now = Instant::now();
             if scan.is_none()
                 && !vs.iter().any(|v| v.busy)
                 && let Some(v) = vs
                     .iter_mut()
                     .filter(|v| !v.opening && v.due.is_some())
-                    .min_by_key(|v| v.due)
+                    // Of those already due, the drive that holds home goes first, external ones last.
+                    .min_by_key(|v| {
+                        let root = &v.mount.root;
+                        let near = if cat.home.starts_with(root) {
+                            root.as_os_str().len()
+                        } else {
+                            0
+                        };
+                        (v.due.max(Some(now)), v.mount.external, Reverse(near))
+                    })
             {
                 let left = v.due.unwrap().saturating_duration_since(Instant::now());
                 if left.is_zero() {

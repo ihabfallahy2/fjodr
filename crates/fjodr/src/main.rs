@@ -63,11 +63,12 @@ fn run() -> Result<(), String> {
             {
                 return Err("scan requires an absolute root with no parent components".into());
             }
-            let options = policy::scan_options(
+            let mut options = policy::scan_options(
                 Path::new(&home),
                 Path::new(&root),
                 &config::Config::load(Path::new(&home)).map_err(|e| e.to_string())?,
             );
+            options.threads = drives::scan_threads(Path::new(&root));
             unsafe {
                 if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0
                     || libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) != 0

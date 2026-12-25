@@ -283,17 +283,13 @@ fn context_and_agent_reload() {
     c.wait("normal", 1);
     let hello = json!({"op":"hello","v":1});
     assert_eq!(c.ask(hello.clone())["agent"], "claude");
-    for (q, message) in [
-        ("alias", "unsafe context"),
-        ("normal", "agent runtime unavailable"),
-    ] {
+    let mut attach = |q: &str| {
         let r = c.query(q);
         let id = r["items"][0]["id"].as_str().unwrap();
-        assert_eq!(
-            c.ask(json!({"op":"ai.send","text":"question","context":[id]}))["message"],
-            message
-        );
-    }
+        c.ask(json!({"op":"ai.send","text":"question","context":[id]}))
+    };
+    assert_eq!(attach("alias")["message"], "unsafe context");
+    assert_eq!(attach("normal")["ev"], "ai.state");
     t.config("agent='codex'\nhistory=false\nwatch_budget=32");
     let start = Instant::now();
     while c.ask(hello.clone())["agent"] != "codex" {
