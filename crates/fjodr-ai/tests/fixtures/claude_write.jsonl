@@ -1,0 +1,20 @@
+{"type": "system", "subtype": "init", "session_id": "00000000-0000-4000-8000-000000000001", "permissionMode": "default", "mcp_servers": [], "cwd": "/tmp/agent-work"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Write", "input": {"file_path": "/tmp/agent-work/x", "content": "hi"}}]}}
+{"type": "control_request", "request_id": "00000000-0000-4000-8000-000000000001", "request": {"subtype": "can_use_tool", "tool_name": "Write", "input": {"file_path": "/tmp/agent-work/x", "content": "hi"}, "description": "x", "tool_use_id": "toolu_1"}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "I couldn't create"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": " `x`. The write was den"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ied, so"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": " the file do"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "esn't exist. I ha"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ven't tried another way, since"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": " you asked me to do noth"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ing else. If you all"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ow file"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": " writes for"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": " `"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "/tmp/fjod"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "r-ai-probe/"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "claude-work`, I can"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": " try again."}}}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "I couldn't create `x`. The write was denied, so the file doesn't exist. I haven't tried another way, since you asked me to do nothing else. If you allow file writes for `/tmp/agent-work`, I can try again."}]}}
+{"type": "result", "subtype": "success", "is_error": false, "result": "I couldn't create `x`. The write was denied, so the file doesn't exist. I haven't tried another way, since you asked me to do nothing else. If you allow file writes for `/tmp/agent-work`, I can try again."}

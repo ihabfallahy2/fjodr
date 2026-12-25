@@ -1,7 +1,16 @@
-//! Conversation with an agent CLI. This is the agreed public API; the implementation is pending.
+//! Conversation with an agent CLI.
 
+mod claude;
+mod codex;
+mod conversation;
+mod policy;
+mod process;
+mod visible;
+
+use conversation::Handle;
 use fjodr_proto::{Agent, Event};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -22,34 +31,48 @@ pub struct Options {
 
 /// One conversation at a time. Methods return at once; everything that happens arrives through
 /// the `emit` function given to `new`, already as protocol events, from a background thread.
-pub struct Conversation {}
+pub struct Conversation {
+    handle: Mutex<Handle>,
+}
 
 impl Conversation {
-    pub fn new(_options: Options, _emit: Box<dyn Fn(Event) + Send + Sync>) -> Conversation {
-        todo!()
+    pub fn new(options: Options, emit: Box<dyn Fn(Event) + Send + Sync>) -> Conversation {
+        Conversation {
+            handle: Mutex::new(Handle::start(options, emit)),
+        }
     }
-    pub fn open(&self, _agent: Option<Agent>) {
-        todo!()
+    pub fn open(&self, agent: Option<Agent>) {
+        if let Ok(h) = self.handle.lock() {
+            h.open(agent);
+        }
     }
-    pub fn send(&self, _text: String, _context: Vec<PathBuf>) {
-        todo!()
+    pub fn send(&self, text: String, context: Vec<PathBuf>) {
+        if let Ok(h) = self.handle.lock() {
+            h.send_text(text, context);
+        }
     }
     /// Unknown, answered or expired requests are ignored.
-    pub fn decide(&self, _request: &str, _allow: bool) {
-        todo!()
+    pub fn decide(&self, request: &str, allow: bool) {
+        if let Ok(h) = self.handle.lock() {
+            h.decide(request.to_string(), allow);
+        }
     }
     pub fn stop(&self) {
-        todo!()
+        if let Ok(h) = self.handle.lock() {
+            h.stop();
+        }
     }
     pub fn reset(&self) {
-        todo!()
+        if let Ok(h) = self.handle.lock() {
+            h.reset();
+        }
     }
     /// `Event::AiSnapshot`, or `None` without a conversation.
     pub fn snapshot(&self) -> Option<Event> {
-        todo!()
+        self.handle.lock().ok()?.snapshot()
     }
     /// Process id of the running agent. The service refuses `ai.decide` from its descendants.
     pub fn pid(&self) -> Option<u32> {
-        todo!()
+        self.handle.lock().ok()?.pid()
     }
 }
