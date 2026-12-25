@@ -2,7 +2,9 @@ mod catalog;
 mod config;
 mod desktop;
 mod drives;
+mod monitor;
 mod policy;
+mod watch;
 
 use std::{env, path::Path, process::ExitCode};
 
