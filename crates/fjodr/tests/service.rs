@@ -50,8 +50,7 @@ impl Temp {
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
-            .env("FJODR_TEST_MOUNTINFO", self.home.join("mountinfo"))
-            .env("FJODR_TEST_AGENT_PID", std::process::id().to_string());
+            .env("FJODR_TEST_MOUNTINFO", self.home.join("mountinfo"));
         c
     }
     fn stop(&mut self) {
@@ -267,14 +266,17 @@ fn context_and_agent_reload() {
     fs::create_dir_all(&bin).unwrap();
     for agent in ["claude", "codex"] {
         let path = bin.join(agent);
-        fs::File::create(&path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fjodr-ai/tests/fakes/codex-dies"),
+            path,
+        )
+        .unwrap();
     }
     fs::File::create(t.home.join("tree/normal")).unwrap();
     symlink("normal", t.home.join("tree/alias")).unwrap();
     t.child = Some(
         t.cmd()
-            .env_remove("FJODR_TEST_AGENT_PID")
+            .env("FJODR_TEST_BAR_PID", std::process::id().to_string())
             .arg("service")
             .spawn()
             .unwrap(),
@@ -295,5 +297,34 @@ fn context_and_agent_reload() {
     while c.ask(hello.clone())["agent"] != "codex" {
         assert!(start.elapsed() < Duration::from_secs(1));
         sleep(Duration::from_millis(10))
+    }
+}
+
+#[test]
+fn agent_has_no_socket_operations_even_with_bar_override() {
+    let mut t = Temp::new("agent");
+    t.config("");
+    let pid = std::process::id().to_string();
+    t.child = Some(
+        t.cmd()
+            .env("FJODR_TEST_AGENT_PID", &pid)
+            .env("FJODR_TEST_BAR_PID", &pid)
+            .arg("service")
+            .spawn()
+            .unwrap(),
+    );
+    for req in [
+        json!({"op":"hello","v":1}),
+        json!({"op":"status"}),
+        json!({"op":"rescan"}),
+        json!({"op":"query","id":1,"q":"fake"}),
+        json!({"op":"act","action":"open","id":1,"item":"fake"}),
+        json!({"op":"ai.open"}),
+        json!({"op":"ai.stop"}),
+        json!({"op":"ai.new"}),
+        json!({"op":"ai.send","text":"fake"}),
+        json!({"op":"ai.decide","request":"fake","allow":true}),
+    ] {
+        assert_eq!(t.connect().ask(req)["message"], "untrusted agent peer");
     }
 }
