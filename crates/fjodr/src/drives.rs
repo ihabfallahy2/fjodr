@@ -1,0 +1,179 @@
+use crate::config::Config;
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub root: PathBuf,
+    pub label: String,
+    pub external: bool,
+    pub id: String,
+    pub instance: String,
+}
+pub fn hash(key: impl Hash) -> String {
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+fn path(raw: &[u8]) -> PathBuf {
+    let mut bytes = vec![];
+    let mut s = raw;
+    while !s.is_empty() {
+        if s[0] == b'\\' && s.len() >= 4 && s[1..4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            bytes.push((s[1] - 48) * 64 + (s[2] - 48) * 8 + s[3] - 48);
+            s = &s[4..]
+        } else {
+            bytes.push(s[0]);
+            s = &s[1..]
+        }
+    }
+    Path::new(OsStr::from_bytes(&bytes)).to_owned()
+}
+pub fn source() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("FJODR_TEST_MOUNTINFO") {
+        return p.into();
+    }
+    "/proc/self/mountinfo".into()
+}
+pub fn list(c: &Config) -> io::Result<Vec<Mount>> {
+    if !c.roots.is_empty() {
+        let mut seen = HashSet::new();
+        return Ok(c
+            .roots
+            .iter()
+            .filter(|p| seen.insert(*p) && p.is_dir())
+            .map(|p| mount(p.clone(), hash(p), String::new()))
+            .collect());
+    }
+    let mut uuid = HashMap::new();
+    for entry in fs::read_dir("/dev/disk/by-uuid")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(dev) = entry.path().canonicalize() {
+            uuid.insert(dev, entry.file_name());
+        }
+    }
+    Ok(parse(&fs::read(source())?, c.network, &uuid))
+}
+fn mount(root: PathBuf, id: String, instance: String) -> Mount {
+    let external = ["/run/media", "/media", "/mnt"]
+        .iter()
+        .any(|prefix| root.starts_with(prefix));
+    let label = root
+        .file_name()
+        .unwrap_or(OsStr::new("/"))
+        .to_string_lossy()
+        .into_owned();
+    Mount {
+        root,
+        label,
+        external,
+        id,
+        instance,
+    }
+}
+fn parse(raw: &[u8], network: bool, uuid: &HashMap<PathBuf, std::ffi::OsString>) -> Vec<Mount> {
+    let mut rows = vec![];
+    for line in raw.split(|b| *b == 10) {
+        let f: Vec<_> = line.split(|b| *b == 32).collect();
+        let Some(i) = f.iter().position(|v| *v == b"-") else {
+            continue;
+        };
+        if i < 6 || i + 3 >= f.len() {
+            continue;
+        }
+        let fs = f[i + 1];
+        let dev = path(f[i + 2]);
+        let root = path(f[4]);
+        let sub = path(f[3]);
+        let local = matches!(
+            fs,
+            b"ext2"
+                | b"ext3"
+                | b"ext4"
+                | b"xfs"
+                | b"btrfs"
+                | b"zfs"
+                | b"f2fs"
+                | b"vfat"
+                | b"exfat"
+                | b"ntfs"
+                | b"ntfs3"
+                | b"hfsplus"
+                | b"bcachefs"
+                | b"iso9660"
+                | b"udf"
+        ) || (fs == b"fuseblk" && dev.starts_with("/dev"));
+        if !(local || network && matches!(fs, b"nfs" | b"nfs4" | b"cifs" | b"smb3" | b"fuse.sshfs"))
+            || [
+                "/efi",
+                "/boot/efi",
+                "/proc",
+                "/sys",
+                "/dev",
+                "/tmp",
+                "/var/lib/docker",
+                "/var/lib/containers",
+            ]
+            .iter()
+            .any(|p| root.starts_with(p))
+            || root.starts_with("/run") && !root.starts_with("/run/media")
+            || root == Path::new("/boot") && fs == b"vfat"
+        {
+            continue;
+        }
+        let volume = uuid
+            .get(&dev)
+            .map(|p| p.as_os_str())
+            .unwrap_or(dev.as_os_str());
+        let subid = f[i + 3]
+            .split(|v| *v == 44)
+            .find(|v| v.starts_with(b"subvolid="));
+        let id = hash((
+            fs,
+            volume,
+            subid,
+            if subid.is_none() { Some(&sub) } else { None },
+        ));
+        rows.push((
+            f[2],
+            sub,
+            mount(root, id, String::from_utf8_lossy(f[0]).into_owned()),
+        ));
+    }
+    rows.sort_by_key(|(_, sub, m)| (sub.components().count(), m.root.components().count()));
+    let mut result: Vec<(&[u8], PathBuf, Mount)> = vec![];
+    for (device, sub, m) in rows {
+        if !result.iter().any(|(d, s, v)| {
+            v.id == m.id || v.root == m.root || (*d == device && sub.starts_with(s))
+        }) {
+            result.push((device, sub, m))
+        }
+    }
+    result.into_iter().map(|(_, _, m)| m).collect()
+}
+#[test]
+fn mount_selection() {
+    let mounts = parse(
+        br"1 0 0:1 /@ / rw - btrfs disk rw,subvolid=1
+2 0 0:2 /@home /home rw - btrfs disk rw,subvolid=2
+3 0 0:2 /@home/a /bind rw - btrfs disk rw,subvolid=2
+4 0 0:3 / /run/media/test/My\040Disk rw - exfat other rw
+5 0 0:4 / /net rw - nfs remote rw
+6 0 0:5 / /overlay rw - overlay overlay rw
+",
+        false,
+        &HashMap::new(),
+    );
+    assert_eq!(mounts.len(), 3);
+    assert!(mounts.iter().any(|m| m.external && m.label == "My Disk"));
+}

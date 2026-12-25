@@ -124,7 +124,6 @@ pub fn scan_options(
 }
 
 /// Results and action contexts must both pass this check.
-#[allow(dead_code)]
 pub fn secret_file(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -270,4 +269,14 @@ mod tests {
                 .contains(&PathBuf::from("/home/example/.config/chromium"))
         );
     }
+}
+
+pub fn allowed(opt: &fjodr_index::ScanOptions, path: &Path, is_dir: bool) -> bool {
+    !opt.exclude_paths.iter().any(|p| path.starts_with(p))
+        && !path.components().any(|c| {
+            opt.exclude_names
+                .iter()
+                .any(|n| c.as_os_str() == n.as_str())
+        })
+        && (is_dir || !secret_file(path))
 }

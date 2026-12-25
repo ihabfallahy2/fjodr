@@ -1,4 +1,7 @@
+mod catalog;
 mod config;
+mod desktop;
+mod drives;
 mod policy;
 
 use std::{env, path::Path, process::ExitCode};
