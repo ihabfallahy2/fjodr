@@ -1,5 +1,5 @@
 use crate::policy::Op;
-use crate::visible::visible;
+use crate::visible::{describe, visible};
 use fjodr_proto::StepKind;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -30,13 +30,17 @@ fn isolated(bin: &Path, root: &Path, cwd: &Path) -> std::io::Result<Command> {
         "/dev",
     ])
     .env("CODEX_HOME", root);
-    let config = root.join("config.toml");
-    if config.try_exists()? {
+    // The user's settings and general instructions are for their projects, not for a small bar.
+    // These are often links, and bwrap only mounts over the real file.
+    for name in ["config.toml", "AGENTS.md", "AGENTS.override.md"] {
+        let Ok(path) = root.join(name).canonicalize() else {
+            continue;
+        };
         let empty = std::fs::File::open("/dev/null")?;
         cmd.arg("--ro-bind-data")
             .arg(empty.as_raw_fd().to_string())
-            .arg(config);
-        // Keep only this empty input open for bwrap across exec.
+            .arg(path);
+        // Keep only these empty inputs open for bwrap across exec.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::fcntl(empty.as_raw_fd(), libc::F_SETFD, 0) == -1 {
@@ -46,12 +50,15 @@ fn isolated(bin: &Path, root: &Path, cwd: &Path) -> std::io::Result<Command> {
             });
         }
     }
-    for path in [root.join("rules"), root.join("skills")].into_iter().chain(
-        cwd.ancestors()
-            .map(|dir| dir.join(".codex"))
-            .filter(|p| p != root),
-    ) {
-        if path.try_exists()? {
+    let real_root = root.canonicalize().ok();
+    let project = cwd.ancestors().map(|dir| dir.join(".codex"));
+    for path in [root.join("rules"), root.join("skills")]
+        .into_iter()
+        .chain(project)
+    {
+        if let Ok(path) = path.canonicalize()
+            && Some(&path) != real_root.as_ref()
+        {
             cmd.arg("--tmpfs").arg(path);
         }
     }
@@ -264,6 +271,10 @@ pub fn parse_ask(msg: &Value, cwd: &Path, files: &FileChanges) -> Option<ToolAsk
                 _ => StepKind::Command,
             };
             let command = &params["command"];
+            let mut shown = json!({"command": command, "cwd": params["cwd"]});
+            if let Some(reason) = params["reason"].as_str() {
+                shown["reason"] = json!(reason);
+            }
             let dir = &params["cwd"];
             let valid = (command.as_str().is_some_and(|s| !s.trim().is_empty())
                 || command
@@ -274,7 +285,7 @@ pub fn parse_ask(msg: &Value, cwd: &Path, files: &FileChanges) -> Option<ToolAsk
                 && params["additionalPermissions"].is_null();
             (
                 kind,
-                format!("cwd: {dir}\ncommand: {command}"),
+                describe(&shown),
                 if valid { Op::Command } else { Op::Invalid },
             )
         }
@@ -284,7 +295,7 @@ pub fn parse_ask(msg: &Value, cwd: &Path, files: &FileChanges) -> Option<ToolAsk
                 .unwrap_or(&Value::Null);
             (
                 StepKind::Edit,
-                format!("cwd: {}\n{changes}", cwd.display()),
+                describe(&json!({"cwd": cwd, "changes": changes})),
                 patch(changes).unwrap_or(Op::Invalid),
             )
         }
@@ -422,6 +433,8 @@ fn cli_ignores_user_and_project_tools() {
     ] {
         fs::write(path, "decoy").unwrap();
     }
+    fs::write(base.join("shared.md"), "decoy").unwrap();
+    std::os::unix::fs::symlink(base.join("shared.md"), root.join("AGENTS.md")).unwrap();
     let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/codex-isolated");
     let mut cmd = isolated(&bin, &root, &cwd).unwrap();
     let args: Vec<_> = cmd.get_args().collect();

@@ -55,6 +55,7 @@ struct State {
     entries: Vec<Entry>,
     pending: Option<Pending>,
     live: Option<Live>,
+    waiting: VecDeque<Value>,
     queue: VecDeque<(String, Vec<Attachment>)>,
     attached: Vec<Attachment>,
     assistant: String,
@@ -156,6 +157,7 @@ fn worker(
         pending: None,
         live: None,
         queue: VecDeque::new(),
+        waiting: VecDeque::new(),
         attached: Vec::new(),
         assistant: String::new(),
         last_use: Instant::now(),
@@ -180,6 +182,7 @@ fn worker(
         }
         pump_agent(&mut st);
         check_timeouts(&mut st);
+        next_ask(&mut st);
         publish(&st, &shared);
     }
 }
@@ -228,7 +231,7 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
         }
         Cmd::Stop => {
             st.last_use = Instant::now();
-            deny_pending(st);
+            deny_all(st);
             interrupt(st);
             st.queue.clear();
             finish_turn(st, true);
@@ -453,14 +456,12 @@ fn handle_msg(st: &mut State, msg: Value) {
 }
 
 fn handle_claude(st: &mut State, msg: Value) {
-    if msg["type"] == "control_cancel_request"
-        || (msg["type"] == "control_request" && st.pending.is_some())
-    {
-        deny_pending(st);
-        if msg["type"] == "control_cancel_request" {
-            return;
-        }
-        reply_ask(st, &msg, false);
+    if msg["type"] == "control_cancel_request" {
+        withdraw(st, "request_id", &msg["request_id"]);
+        return;
+    }
+    if msg["type"] == "control_request" && st.pending.is_some() {
+        st.waiting.push_back(msg);
         return;
     }
     if let Some(id) = claude::session_id(&msg) {
@@ -504,10 +505,13 @@ fn handle_codex(st: &mut State, msg: Value) {
     if let Some(delta) = codex::text_delta(&msg) {
         push_text(st, &delta);
     }
+    if msg["method"] == "serverRequest/resolved" {
+        withdraw(st, "id", &msg["params"]["requestId"]);
+        return;
+    }
     if let Some(p) = &st.pending {
         let item = p.proposal.pointer("/params/itemId");
         let withdrawn = match msg["method"].as_str() {
-            Some("serverRequest/resolved" | "$/cancelRequest") => true,
             Some("item/completed" | "item/started") => msg.pointer("/params/item/id") == item,
             Some("item/fileChange/patchUpdated") => !unchanged(st, p),
             _ => false,
@@ -519,8 +523,7 @@ fn handle_codex(st: &mut State, msg: Value) {
     let Some(live) = &st.live else { return };
     if let Some(ask) = codex::parse_ask(&msg, &st.options.workdir, &live.files) {
         if st.pending.is_some() {
-            deny_pending(st);
-            reply_ask(st, &msg, false);
+            st.waiting.push_back(msg);
             return;
         }
         on_ask(st, msg, ask.kind, ask.detail, ask.op);
@@ -681,6 +684,30 @@ fn reply_ask(st: &mut State, msg: &Value, allow: bool) {
     }
 }
 
+/// The agent took a request back: nobody may answer it any more.
+fn withdraw(st: &mut State, key: &str, id: &Value) {
+    st.waiting.retain(|msg| &msg[key] != id);
+    if st.pending.as_ref().is_some_and(|p| &p.proposal[key] == id) {
+        deny_pending(st);
+    }
+}
+
+/// Requests that arrived while another one was on screen are shown one by one.
+fn next_ask(st: &mut State) {
+    while st.pending.is_none()
+        && let Some(msg) = st.waiting.pop_front()
+    {
+        handle_msg(st, msg);
+    }
+}
+
+fn deny_all(st: &mut State) {
+    deny_pending(st);
+    while let Some(msg) = st.waiting.pop_front() {
+        reply_ask(st, &msg, false);
+    }
+}
+
 fn deny_pending(st: &mut State) {
     if let Some(p) = st.pending.take() {
         reply_pending(st, &p, false);
@@ -766,7 +793,7 @@ fn check_timeouts(st: &mut State) {
 }
 
 fn reset_conversation(st: &mut State) {
-    deny_pending(st);
+    deny_all(st);
     stop_live(st);
     st.entries.clear();
     st.queue.clear();
@@ -785,7 +812,7 @@ fn stop_live(st: &mut State) {
 }
 
 fn fail(st: &mut State, error: String) {
-    deny_pending(st);
+    deny_all(st);
     st.working = false;
     settle_steps(st, StepStatus::Failed);
     stop_live(st);
@@ -841,7 +868,7 @@ fn ensure_workdir(path: &PathBuf) -> std::io::Result<()> {
 
 fn instructions() -> &'static str {
     "You live in a small search bar on an Omarchy desktop. Answer briefly in the user's language. \
-You have no terminal, so use pkexec instead of sudo. Follow the Omarchy skill files if they are present. \
+You have no terminal, so use run0 instead of sudo. Follow the Omarchy skill files if they are present. \
 You may prepare a purchase but never place an order or pay. \
 You cannot search the user's files. The user can attach results from the bar. \
 Do not open secrets such as keys, tokens, credential files or .env files."

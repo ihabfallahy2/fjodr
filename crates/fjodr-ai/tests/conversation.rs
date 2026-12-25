@@ -333,3 +333,22 @@ fn old_approval_does_not_apply_to_another_backend() {
         previous = Some(c.request);
     }
 }
+
+#[test]
+fn two_requests_at_once_are_asked_one_by_one() {
+    let h = Harness::start(Agent::Claude, "claude-pair");
+    h.conv.send("both".into(), vec![]);
+    let ask = || loop {
+        if let Event::AiConfirm(c) = h.wait(|_| true) {
+            break c;
+        }
+    };
+    let first = ask();
+    assert!(first.detail.contains("touch first"), "{}", first.detail);
+    h.conv.decide(&first.request, true);
+    let second = ask();
+    assert!(second.detail.contains("touch second"), "{}", second.detail);
+    h.conv.decide(&second.request, false);
+    h.wait(|e| matches!(e, Event::AiText { delta } if delta == "allowed denied"));
+    h.wait(|e| matches!(e, Event::AiDone { .. }));
+}

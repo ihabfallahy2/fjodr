@@ -121,14 +121,41 @@ pub fn judge(op: &Op, ctx: &Ctx) -> Verdict {
 pub fn danger(command_or_detail: &str) -> bool {
     let lower = command_or_detail.to_ascii_lowercase();
     const WORDS: &[&str] = &[
-        "sudo", "pkexec", "doas", "rm ", "rm\t", "rmdir", "unlink", "shred", "dd ", "mkfs",
-        "wipefs", "fdisk", "parted", "reboot", "shutdown", "poweroff",
+        "sudo",
+        "pkexec",
+        "run0",
+        "systemd-run",
+        "doas",
+        "rm ",
+        "rm\t",
+        "rmdir",
+        "unlink",
+        "shred",
+        "dd ",
+        "mkfs",
+        "wipefs",
+        "fdisk",
+        "parted",
+        "reboot",
+        "shutdown",
+        "poweroff",
     ];
     WORDS.iter().any(|w| lower.contains(w))
+        || names_secret(command_or_detail)
         || lower.starts_with("rm")
         || lower.contains("/dev/sd")
         || lower.contains("/dev/nvme")
         || lower.contains("/dev/disk")
+}
+
+/// The user may still approve it, but must see that it touches a place with secrets.
+fn names_secret(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "'\"`;|&<>()={},:".contains(c))
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            let path = Path::new(word);
+            secret_file(path) || secret_place(path, Path::new("~"))
+        })
 }
 
 #[cfg(test)]
@@ -221,6 +248,9 @@ mod table {
 
     #[test]
     fn danger_words() {
+        assert!(danger("command: base64 <\"/srv/app/.env\""));
+        assert!(danger("run0 pacman -Syu"));
+        assert!(!danger("command: ls -la /usr/share"));
         assert!(danger("pkexec pacman -S foo"));
         assert!(danger("rm -rf /tmp/x"));
         assert!(!danger("cat note.txt"));

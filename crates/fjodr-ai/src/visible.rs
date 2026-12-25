@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 /// Makes control characters and bidirectional overrides visible in plain text.
 pub fn visible(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -20,9 +22,57 @@ pub fn visible(input: &str) -> String {
     out
 }
 
+/// Writes a JSON value for people: every field, texts with their real line breaks.
+/// Lines inside a value are indented, so a value cannot pass for another field.
+pub fn describe(value: &Value) -> String {
+    let mut out = String::new();
+    write(value, 0, &mut out);
+    out.trim_end().to_string()
+}
+
+fn write(value: &Value, depth: usize, out: &mut String) {
+    let pad = "  ".repeat(depth);
+    let mut field = |name: &str, value: &Value| {
+        out.push_str(&pad);
+        out.push_str(name);
+        match value {
+            Value::String(s) if !s.contains('\n') => out.push_str(&format!(" {s}\n")),
+            Value::String(_) | Value::Object(_) | Value::Array(_) => {
+                out.push('\n');
+                write(value, depth + 1, out);
+            }
+            other => out.push_str(&format!(" {other}\n")),
+        }
+    };
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .for_each(|(k, v)| field(&format!("{}:", k.replace('\n', "\\n")), v)),
+        Value::Array(list) => list.iter().for_each(|v| field("-", v)),
+        Value::String(s) => s
+            .split('\n')
+            .for_each(|line| out.push_str(&format!("{pad}{line}\n"))),
+        other => out.push_str(&format!("{pad}{other}\n")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn describes_every_field_and_no_value_fakes_one() {
+        let v = json!({"path": "/a", "text": "x\nreplace_all: false", "replace_all": true});
+        let shown = describe(&v);
+        assert!(shown.contains("path: /a"));
+        assert!(shown.contains("\n  replace_all: false"));
+        assert!(shown.lines().any(|l| l == "replace_all: true"));
+        assert_eq!(
+            describe(&json!([{"path": "a"}, {"path": "b"}])),
+            "-\n  path: a\n-\n  path: b"
+        );
+    }
 
     #[test]
     fn shows_controls_and_bidi() {

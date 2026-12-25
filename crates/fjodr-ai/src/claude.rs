@@ -1,5 +1,5 @@
 use crate::policy::Op;
-use crate::visible::visible;
+use crate::visible::{describe, visible};
 use fjodr_proto::StepKind;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ fn classify(tool: &str, input: &Value, cwd: &Path) -> (StepKind, String, Op) {
         ),
         _ => (StepKind::Other, Op::Invalid),
     };
-    (kind, format!("{tool} {input}"), op)
+    (kind, format!("{tool}\n{}", describe(input)), op)
 }
 
 pub fn text_delta(msg: &Value) -> Option<String> {
@@ -268,7 +268,7 @@ mod tests {
             &json!({"file_path":"a","old_string":"fake","new_string":"example","replace_all":true}),
             cwd,
         );
-        assert!(detail.contains("\"replace_all\":true"));
+        assert!(detail.contains("\nreplace_all: true"));
     }
 }
 
