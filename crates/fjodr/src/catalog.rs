@@ -33,6 +33,7 @@ pub struct Volume {
     pub failures: u32,
     pub changes: Vec<Change>,
     pub generation: u64,
+    pub disk: String,
 }
 pub fn now() -> i64 {
     SystemTime::now()
@@ -84,13 +85,6 @@ fn ranges(text: &str, bytes: Vec<(u32, u32)>) -> Vec<[u32; 2]> {
         })
         .collect()
 }
-fn matches_key(a: &Key, b: &Key) -> bool {
-    match (a, b) {
-        (Key::App(a), Key::App(b)) => a == b,
-        (Key::Path(a), Key::Path(b)) => a == b,
-        _ => false,
-    }
-}
 fn subtitle(home: &Path, p: &Path) -> String {
     let dir = p.parent().unwrap_or(p);
     dir.strip_prefix(home).map_or_else(
@@ -133,19 +127,23 @@ impl Catalog {
             vec![]
         };
         let mut candidates = vec![];
-        for key in keys.iter().map(Some).chain((!recent).then_some(None)) {
-            let query = match key {
-                Some(Key::Path(p)) => p.to_string_lossy(),
-                Some(Key::App(id)) => id.as_str().into(),
-                None => q.into(),
-            };
-            let count = if recent { 256 } else { limit + 16 };
-            if !matches!(key, Some(Key::App(_))) {
-                for (index, opt, label, generation) in &sources {
-                    for hit in index.read().unwrap().search(&query, count) {
-                        if matches!(key,Some(Key::Path(p)) if *p!=hit.path)
-                            || !policy::allowed(opt, &hit.path, hit.is_dir)
-                        {
+        if recent {
+            let volumes = self.volumes.lock().unwrap();
+            for key in &keys {
+                match key {
+                    Key::Path(p) => {
+                        let Some(v) = volumes
+                            .iter()
+                            .filter(|v| p.starts_with(&v.mount.root))
+                            .max_by_key(|v| v.mount.root.as_os_str().len())
+                        else {
+                            continue;
+                        };
+                        let Some(index) = &v.index else { continue };
+                        let Some(hit) = index.read().unwrap().lookup(p) else {
+                            continue;
+                        };
+                        if !policy::allowed(&v.policy, &hit.path, hit.is_dir) {
                             continue;
                         }
                         let title = hit
@@ -154,16 +152,87 @@ impl Catalog {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
-                        let item = Item {
+                        candidates.push((
+                            hit.score,
+                            Item {
+                                id: String::new(),
+                                kind: if hit.is_dir { Kind::Folder } else { Kind::File },
+                                subtitle: subtitle(&self.home, &hit.path),
+                                icon: None,
+                                matches: vec![],
+                                title,
+                                actions: vec![
+                                    Action::Open,
+                                    Action::Reveal,
+                                    Action::CopyPath,
+                                    Action::CopyFile,
+                                    Action::Terminal,
+                                ],
+                                size: (!hit.is_dir && hit.size != 0).then_some(hit.size),
+                                modified: (hit.modified != 0).then_some(hit.modified),
+                                drive: v.mount.external.then(|| v.mount.label.clone()),
+                            },
+                            Target {
+                                key: Key::Path(hit.path),
+                                dir: hit.is_dir,
+                                generation: Some(v.generation),
+                            },
+                        ));
+                    }
+                    Key::App(id) => {
+                        for hit in self.apps.read().unwrap().search(id, 256) {
+                            if hit.id != *id {
+                                continue;
+                            }
+                            candidates.push((
+                                hit.score,
+                                Item {
+                                    id: String::new(),
+                                    kind: Kind::App,
+                                    subtitle: hit.comment,
+                                    icon: hit.icon,
+                                    matches: vec![],
+                                    title: hit.name,
+                                    actions: vec![Action::Open],
+                                    size: None,
+                                    modified: None,
+                                    drive: None,
+                                },
+                                Target {
+                                    key: Key::App(hit.id),
+                                    dir: false,
+                                    generation: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                if candidates.len() >= limit {
+                    break;
+                }
+            }
+            drop(volumes);
+        } else {
+            let count = limit + 16;
+            for (index, opt, label, generation) in &sources {
+                for hit in index.read().unwrap().search(q, count) {
+                    if !policy::allowed(opt, &hit.path, hit.is_dir) {
+                        continue;
+                    }
+                    let title = hit
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    candidates.push((
+                        hit.score,
+                        Item {
                             id: String::new(),
                             kind: if hit.is_dir { Kind::Folder } else { Kind::File },
                             subtitle: subtitle(&self.home, &hit.path),
                             icon: None,
-                            matches: if recent {
-                                vec![]
-                            } else {
-                                ranges(&title, hit.matches)
-                            },
+                            matches: ranges(&title, hit.matches),
                             title,
                             actions: vec![
                                 Action::Open,
@@ -172,51 +241,39 @@ impl Catalog {
                                 Action::CopyFile,
                                 Action::Terminal,
                             ],
-                            size: (!hit.is_dir).then_some(hit.size),
-                            modified: Some(hit.modified),
+                            size: (!hit.is_dir && hit.size != 0).then_some(hit.size),
+                            modified: (hit.modified != 0).then_some(hit.modified),
                             drive: label.clone(),
-                        };
-                        let target = Target {
+                        },
+                        Target {
                             key: Key::Path(hit.path),
                             dir: hit.is_dir,
                             generation: Some(*generation),
-                        };
-                        if key.is_none_or(|k| matches_key(k, &target.key)) {
-                            candidates.push((hit.score, item, target))
-                        }
-                    }
+                        },
+                    ));
                 }
             }
-            if !matches!(key, Some(Key::Path(_))) {
-                for hit in self.apps.read().unwrap().search(&query, count) {
-                    let item = Item {
+            for hit in self.apps.read().unwrap().search(q, count) {
+                candidates.push((
+                    hit.score,
+                    Item {
                         id: String::new(),
                         kind: Kind::App,
                         subtitle: hit.comment,
                         icon: hit.icon,
-                        matches: if recent {
-                            vec![]
-                        } else {
-                            ranges(&hit.name, hit.matches)
-                        },
+                        matches: ranges(&hit.name, hit.matches),
                         title: hit.name,
                         actions: vec![Action::Open],
                         size: None,
                         modified: None,
                         drive: None,
-                    };
-                    let target = Target {
+                    },
+                    Target {
                         key: Key::App(hit.id),
                         dir: false,
                         generation: None,
-                    };
-                    if key.is_none_or(|k| matches_key(k, &target.key)) {
-                        candidates.push((hit.score, item, target))
-                    }
-                }
-            }
-            if recent && candidates.len() >= limit {
-                break;
+                    },
+                ));
             }
         }
         // A mount or exclusion can change while a search is in progress.

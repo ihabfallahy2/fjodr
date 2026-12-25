@@ -19,6 +19,15 @@ pub struct ScanOptions {
     pub threads: usize,
 }
 
+/// Extra scan behaviour that does not belong in the stored policy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanMode {
+    /// Names and kinds from directory entries only; size and date stay 0 (unknown).
+    pub names_only: bool,
+    /// Sort each folder's `stat` calls by inode number.
+    pub rotational: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScanStats {
     pub entries: u64,
@@ -30,7 +39,17 @@ pub struct ScanStats {
 /// atomically (temporary file, then rename). Meant to run in its own short-lived process, so
 /// its memory goes back to the system.
 pub fn scan(root: &Path, out: &Path, options: &ScanOptions) -> std::io::Result<ScanStats> {
-    let (rows, stats) = walk::walk(root, out, options)?;
+    scan_mode(root, out, options, ScanMode::default())
+}
+
+/// Like [`scan`], with a names-only first pass or rotational `stat` order.
+pub fn scan_mode(
+    root: &Path,
+    out: &Path,
+    options: &ScanOptions,
+    mode: ScanMode,
+) -> std::io::Result<ScanStats> {
+    let (rows, stats) = walk::walk(root, out, options, mode)?;
     segment::write(out, rows)?;
     Ok(stats)
 }
@@ -97,6 +116,11 @@ impl Index {
     /// one in the name, the others in the name or any folder above. Case and accents are ignored.
     pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
         search::run(self, query, limit)
+    }
+
+    /// Exact path, including overlay changes. Search never touches the indexed drive.
+    pub fn lookup(&self, path: &Path) -> Option<Hit> {
+        search::lookup(self, path)
     }
 
     pub fn apply(&mut self, change: Change) {

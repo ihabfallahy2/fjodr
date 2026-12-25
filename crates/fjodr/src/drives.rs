@@ -16,25 +16,68 @@ pub struct Mount {
     pub id: String,
     pub instance: String,
 }
-/// Several threads help a lot on solid state drives and make a spinning one slower.
-pub fn scan_threads(root: &Path) -> usize {
+fn mount_source(root: &Path) -> Option<PathBuf> {
+    let info = fs::read(source()).ok()?;
+    info.split(|b| *b == b'\n').rev().find_map(|line| {
+        let mut fields = line.split(|b| *b == b' ');
+        let mounted = fields.nth(4).is_some_and(|p| path(p) == root);
+        let source = fields.skip_while(|f| *f != b"-").nth(2)?;
+        mounted.then(|| path(source))
+    })
+}
+fn sys_block(device: &Path) -> Option<PathBuf> {
+    fs::canonicalize(Path::new("/sys/class/block").join(device.file_name()?)).ok()
+}
+fn parent_disk(sys: &Path) -> PathBuf {
+    let mut current = sys.to_path_buf();
+    for _ in 0..8 {
+        if let Ok(entries) = fs::read_dir(current.join("slaves")) {
+            let mut slaves: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            slaves.sort();
+            if let Some(slave) = slaves.first()
+                && let Ok(next) = fs::canonicalize(slave)
+            {
+                current = next;
+                continue;
+            }
+        }
+        if current.join("partition").exists()
+            && let Some(parent) = current.parent()
+        {
+            current = parent.to_path_buf();
+            continue;
+        }
+        break;
+    }
+    current
+}
+/// Physical disk that holds `root`. Device mapper and partitions resolve to the parent.
+/// Unknown devices form their own group, named after the mount.
+pub fn disk_id(root: &Path) -> String {
+    let resolved = mount_source(root)
+        .and_then(|source| fs::canonicalize(source).ok())
+        .and_then(|device| sys_block(&device))
+        .map(|sys| parent_disk(&sys));
+    resolved
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| format!("unknown:{}", root.display()))
+}
+pub fn rotational(root: &Path) -> bool {
     let spinning = || {
-        let info = fs::read("/proc/self/mountinfo").ok()?;
-        let source = info.split(|b| *b == b'\n').rev().find_map(|line| {
-            let mut fields = line.split(|b| *b == b' ');
-            let mounted = fields.nth(4).is_some_and(|p| path(p) == root);
-            let source = fields.skip_while(|f| *f != b"-").nth(2)?;
-            mounted.then(|| path(source))
-        })?;
+        let source = mount_source(root)?;
         let device = fs::canonicalize(source).ok()?;
-        let sys = fs::canonicalize(Path::new("/sys/class/block").join(device.file_name()?)).ok()?;
-        // A partition has no queue of its own.
-        [sys.as_path(), sys.parent()?]
+        let sys = sys_block(&device)?;
+        let disk = parent_disk(&sys);
+        [disk.as_path(), sys.as_path(), sys.parent()?]
             .iter()
             .find_map(|p| fs::read_to_string(p.join("queue/rotational")).ok())
             .map(|s| s.trim() == "1")
     };
-    if spinning().unwrap_or(true) {
+    spinning().unwrap_or(true)
+}
+/// Several threads help a lot on solid state drives and make a spinning one slower.
+pub fn scan_threads(root: &Path) -> usize {
+    if rotational(root) {
         return 1;
     }
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 6))

@@ -28,7 +28,12 @@ struct State {
 const FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
-pub fn walk(root: &Path, out: &Path, opt: &ScanOptions) -> io::Result<(Vec<Row>, ScanStats)> {
+pub fn walk(
+    root: &Path,
+    out: &Path,
+    opt: &ScanOptions,
+    mode: crate::ScanMode,
+) -> io::Result<(Vec<Row>, ScanStats)> {
     use std::os::unix::fs::MetadataExt;
     let denied: std::collections::HashSet<_> = opt
         .exclude_paths
@@ -90,9 +95,19 @@ pub fn walk(root: &Path, out: &Path, opt: &ScanOptions) -> io::Result<(Vec<Row>,
                     ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV | ResolveFlags::BENEATH,
                 )?)?
             };
-            let handle = rustix::io::dup(dir.fd()?)?;
+            let handle = if mode.names_only {
+                None
+            } else {
+                Some(rustix::io::dup(dir.fd()?)?)
+            };
+            let mut entries = Vec::new();
             for entry in dir {
-                let entry = entry?;
+                entries.push(entry?);
+            }
+            if mode.rotational {
+                entries.sort_unstable_by_key(|e| e.ino());
+            }
+            for entry in entries {
                 let name = OsStr::from_bytes(entry.file_name().to_bytes());
                 if name == "."
                     || name == ".."
@@ -104,15 +119,45 @@ pub fn walk(root: &Path, out: &Path, opt: &ScanOptions) -> io::Result<(Vec<Row>,
                 if path == out || opt.exclude_paths.contains(&path) {
                     continue;
                 }
-                let Ok(st) = fs::statat(&handle, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
-                else {
-                    skipped += 1;
-                    continue;
+                let (is_dir, size, modified) = if mode.names_only {
+                    let kind = entry.file_type();
+                    let is_dir = if kind == FileType::Directory {
+                        true
+                    } else if kind == FileType::Unknown {
+                        fs::openat2(
+                            &fd,
+                            path.strip_prefix(root).unwrap_or(&path),
+                            FLAGS,
+                            Mode::empty(),
+                            ResolveFlags::NO_SYMLINKS
+                                | ResolveFlags::NO_XDEV
+                                | ResolveFlags::BENEATH,
+                        )
+                        .is_ok()
+                    } else if kind == FileType::RegularFile || kind == FileType::Symlink {
+                        false
+                    } else {
+                        continue;
+                    };
+                    (is_dir, 0, 0)
+                } else {
+                    let Ok(st) = fs::statat(
+                        handle.as_ref().unwrap(),
+                        entry.file_name(),
+                        AtFlags::SYMLINK_NOFOLLOW,
+                    ) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if st.st_dev != dev || denied.contains(&(st.st_dev, st.st_ino)) {
+                        continue;
+                    }
+                    (
+                        FileType::from_raw_mode(st.st_mode) == FileType::Directory,
+                        st.st_size as u64,
+                        st.st_mtime,
+                    )
                 };
-                if st.st_dev != dev || denied.contains(&(st.st_dev, st.st_ino)) {
-                    continue;
-                }
-                let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
                 let penalty = job.penalty.max(match name.to_str().unwrap_or("") {
                     ".cache"
                     | "node_modules"
@@ -141,8 +186,8 @@ pub fn walk(root: &Path, out: &Path, opt: &ScanOptions) -> io::Result<(Vec<Row>,
                 rows.push(Row {
                     name: name.as_bytes().to_vec(),
                     parent: job.id,
-                    size: st.st_size as u64,
-                    modified: st.st_mtime,
+                    size,
+                    modified,
                     is_dir,
                     depth,
                     quality: 6000 - penalty - if home { 0 } else { 1000 } - depth.min(100) * 5,

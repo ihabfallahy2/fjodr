@@ -17,12 +17,14 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
+const WALK_LIMIT: usize = 20_000;
 pub struct Watch {
     pub file: fs::File,
     dirs: HashMap<i32, PathBuf>,
     todo: VecDeque<PathBuf>,
     seen: HashSet<PathBuf>,
     budget: usize,
+    gap: bool,
     apps: Vec<PathBuf>,
     control: HashSet<PathBuf>,
 }
@@ -32,17 +34,20 @@ pub struct Events {
     pub reload: bool,
     pub apps: bool,
 }
+fn watch_cap() -> usize {
+    let max = fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8192);
+    (max / 2).max(1)
+}
 impl Watch {
     pub fn new(cat: &Catalog) -> io::Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let cap = fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(8192)
-            / 8;
+        let half = watch_cap();
         let mut w = Self {
             file: unsafe { fs::File::from_raw_fd(fd) },
             dirs: HashMap::new(),
@@ -53,8 +58,9 @@ impl Watch {
                 .read()
                 .unwrap()
                 .watch_budget
-                .unwrap_or(4096)
-                .min(cap),
+                .unwrap_or(half)
+                .min(half),
+            gap: false,
             apps: apps::watch_dirs(&cat.home),
             control: HashSet::new(),
         };
@@ -74,9 +80,29 @@ impl Watch {
         }
         w.budget += w.dirs.len();
         let vs = cat.volumes.lock().unwrap();
-        for p in std::iter::once(&cat.home).chain(vs.iter().map(|v| &v.mount.root)) {
-            if eligible(&vs, p, true) && w.dirs.len() < w.budget && w.add(p) {
-                w.todo.push_back(p.clone())
+        let mut seeds = vec![cat.home.clone()];
+        let mut internal: Vec<_> = vs
+            .iter()
+            .filter(|v| !v.mount.external)
+            .map(|v| v.mount.root.clone())
+            .collect();
+        let mut external: Vec<_> = vs
+            .iter()
+            .filter(|v| v.mount.external)
+            .map(|v| v.mount.root.clone())
+            .collect();
+        internal.sort();
+        external.sort();
+        seeds.extend(internal);
+        seeds.extend(external);
+        drop(vs);
+        for p in seeds {
+            if eligible(&cat.volumes.lock().unwrap(), &p, true) {
+                if w.dirs.len() < w.budget && w.add(&p) {
+                    w.todo.push_back(p)
+                } else {
+                    w.gap = true
+                }
             }
         }
         Ok(w)
@@ -109,32 +135,18 @@ impl Watch {
     pub fn expand(&mut self, cat: &Catalog) -> bool {
         for _ in 0..16 {
             if self.dirs.len() >= self.budget {
-                self.todo.clear();
+                self.gap = true;
                 return false;
             }
             let Some(p) = self.todo.pop_front() else {
                 return false;
             };
-            if p == Path::new("/")
-                || (!p.starts_with(&cat.home)
-                    && !cat
-                        .config
-                        .read()
-                        .unwrap()
-                        .roots
-                        .iter()
-                        .any(|r| p.starts_with(r)))
-            {
-                continue;
-            }
             let Ok(entries) = fs::read_dir(&p) else {
                 continue;
             };
             let mut children = vec![];
             for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir())
-                    && !entry.file_name().as_bytes().starts_with(b".")
-                {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
                     children.push(entry.path())
                 }
                 if children.len() >= self.budget {
@@ -143,14 +155,25 @@ impl Watch {
             }
             for path in children {
                 if self.dirs.len() >= self.budget {
+                    self.gap = true;
                     break;
                 }
-                if eligible(&cat.volumes.lock().unwrap(), &path, true) && self.add(&path) {
-                    self.todo.push_back(path)
+                if eligible(&cat.volumes.lock().unwrap(), &path, true) {
+                    if self.add(&path) {
+                        self.todo.push_back(path)
+                    } else {
+                        self.gap = true
+                    }
                 }
             }
         }
         !self.todo.is_empty()
+    }
+    /// True when every eligible folder of `root` has a watch.
+    pub fn covers(&self, root: &Path) -> bool {
+        !self.gap
+            && self.dirs.values().any(|p| p == root)
+            && !self.todo.iter().any(|p| p.starts_with(root))
     }
     pub fn drain(&mut self, cat: &Catalog) -> io::Result<Events> {
         let mut out = Events::default();
@@ -224,8 +247,12 @@ impl Watch {
                 continue;
             }
             let change = if let Ok(m) = path.symlink_metadata() {
-                if m.is_dir() && self.dirs.len() < self.budget && self.add(&path) {
-                    self.todo.push_front(path.clone())
+                if m.is_dir() {
+                    if self.dirs.len() < self.budget && self.add(&path) {
+                        self.todo.push_front(path.clone())
+                    } else {
+                        self.gap = true
+                    }
                 }
                 Change::Upsert {
                     path: path.clone(),
@@ -236,34 +263,97 @@ impl Watch {
             } else {
                 Change::Remove { path: path.clone() }
             };
+            let moved_in = dir && mask & (libc::IN_MOVED_TO | libc::IN_CREATE) != 0;
             let mut vs = cat.volumes.lock().unwrap();
             if let Some(v) = owner(&mut vs, &path) {
-                if !v.dirty {
-                    v.dirty = fs::File::create_new(v.segment.with_extension("dirty")).is_ok()
-                        || v.segment.with_extension("dirty").exists();
-                }
-                if v.busy || v.opening {
-                    if v.changes.len() < 4096 {
-                        v.changes.push(change.clone())
-                    } else {
-                        v.due = Some(Instant::now())
-                    }
-                }
-                if let Some(index) = &v.index {
-                    let mut index = index.write().unwrap();
-                    if index.pending() < 8192 {
-                        index.apply(change)
-                    }
-                    if index.pending() >= 4096 && !v.busy && v.failures == 0 {
-                        v.due = Some(Instant::now())
-                    }
-                }
-                if dir && v.failures == 0 && mask & (libc::IN_MOVED_TO | libc::IN_CREATE) != 0 {
-                    v.due = Some(Instant::now())
+                apply_change(v, change);
+                if moved_in && path.is_dir() {
+                    ingest_tree(self, v, &path);
                 }
             }
         }
         Ok(out)
+    }
+}
+fn apply_change(v: &mut Volume, change: Change) {
+    if !v.dirty {
+        v.dirty = fs::File::create_new(v.segment.with_extension("dirty")).is_ok()
+            || v.segment.with_extension("dirty").exists();
+    }
+    if v.busy || v.opening {
+        if v.changes.len() < 4096 {
+            v.changes.push(change.clone())
+        } else {
+            v.due = Some(Instant::now())
+        }
+    }
+    if let Some(index) = &v.index {
+        let mut index = index.write().unwrap();
+        if index.pending() < 8192 {
+            index.apply(change)
+        }
+        if index.pending() >= 4096 && !v.busy && v.failures == 0 {
+            v.due = Some(Instant::now())
+        }
+    }
+}
+fn ingest_tree(watch: &mut Watch, v: &mut Volume, root: &Path) {
+    let Ok(meta) = root.symlink_metadata() else {
+        return;
+    };
+    let dev = meta.dev();
+    let mut todo = VecDeque::from([root.to_path_buf()]);
+    let mut seen = 0usize;
+    while let Some(dir) = todo.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > WALK_LIMIT {
+                if v.failures == 0 {
+                    v.due = Some(Instant::now())
+                }
+                return;
+            }
+            let path = entry.path();
+            let Ok(m) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if m.dev() != dev {
+                continue;
+            }
+            if !policy::allowed(&v.policy, &path, m.is_dir()) {
+                continue;
+            }
+            if m.file_type().is_symlink() {
+                apply_change(
+                    v,
+                    Change::Upsert {
+                        path,
+                        is_dir: false,
+                        size: m.len(),
+                        modified: m.mtime(),
+                    },
+                );
+                continue;
+            }
+            apply_change(
+                v,
+                Change::Upsert {
+                    path: path.clone(),
+                    is_dir: m.is_dir(),
+                    size: m.len(),
+                    modified: m.mtime(),
+                },
+            );
+            if m.is_dir() {
+                if watch.dirs.len() < watch.budget && watch.add(&path) {
+                    watch.todo.push_back(path.clone());
+                }
+                todo.push_back(path);
+            }
+        }
     }
 }
 fn owner<'a>(vs: &'a mut [Volume], p: &Path) -> Option<&'a mut Volume> {

@@ -197,7 +197,7 @@ pub struct Segment {
 impl Segment {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
-        // SAFETY: published segments are immutable. Writers replace the inode by rename.
+        // Corruption at open is rejected; a segment overwritten in place while in use is outside what we protect, and systemd restarts the service.
         let map = unsafe { Mmap::map(&file)? };
         if map.len() < HEADER || &map[..8] != MAGIC {
             return Err(invalid());

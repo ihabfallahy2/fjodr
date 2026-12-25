@@ -79,8 +79,29 @@ fn run() -> Result<(), String> {
                     ));
                 }
             }
-            let stats = fjodr_index::scan(Path::new(&root), Path::new(&segment), &options)
+            let rotational = drives::rotational(Path::new(&root));
+            if !Path::new(&segment).exists() {
+                fjodr_index::scan_mode(
+                    Path::new(&root),
+                    Path::new(&segment),
+                    &options,
+                    fjodr_index::ScanMode {
+                        names_only: true,
+                        rotational: false,
+                    },
+                )
                 .map_err(|e| format!("scan failed: {e}"))?;
+            }
+            let stats = fjodr_index::scan_mode(
+                Path::new(&root),
+                Path::new(&segment),
+                &options,
+                fjodr_index::ScanMode {
+                    names_only: false,
+                    rotational,
+                },
+            )
+            .map_err(|e| format!("scan failed: {e}"))?;
             println!("{} entries, {} skipped", stats.entries, stats.skipped);
         }
         Some(command) => return Err(format!("unknown command: {command}")),
