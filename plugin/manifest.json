@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "asirem.fjodr",
+  "name": "fjodr",
+  "version": "0.1.0",
+  "author": "asirem",
+  "description": "Spotlight-like search and AI bar for Omarchy",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Fjodr.qml"
+  }
+}

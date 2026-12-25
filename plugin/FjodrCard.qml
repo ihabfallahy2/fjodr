@@ -1,0 +1,1036 @@
+import Quickshell
+import Quickshell.Io
+import QtQuick
+import QtQuick.Controls
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "FjodrLogic.js" as Logic
+
+BorderSurface {
+  id: root
+
+  property bool opened: false
+  property string mode: "search" // "search" | "ai"
+  property real maxCardHeight: Style.space(560)
+  property real maxCardWidth: Style.space(660)
+
+  signal dismissRequested()
+
+  // Menu surface theme tokens
+  property color background: Commons.Color.menu.background
+  property color foreground: Commons.Color.menu.text
+  property color borderColor: Commons.Color.menu.border
+  property color selectedBackground: Commons.Color.menu.selectedBackground
+  property color selectedText: Commons.Color.menu.selectedText
+  property color accent: Commons.Color.accent
+  property color urgent: Commons.Color.urgent
+  readonly property color secondaryText: Util.mix(root.background, root.foreground, 0.76)
+  readonly property int cornerRadius: Style.cornerRadius
+  property string fontFamily: Style.font.menuFamily
+  property int contentMargin: Style.spacing.panelPadding
+
+  // Socket & service state
+  readonly property string socketPath: {
+    var env = Quickshell.env("FJODR_SOCKET")
+    if (env && env.length > 0) return env
+    var xdg = Quickshell.env("XDG_RUNTIME_DIR")
+    return xdg ? (xdg + "/fjodr.sock") : ""
+  }
+  property bool serviceConnected: false
+  property int reconnectAttempt: 0
+
+  // Search state
+  property int queryId: 0
+  property int lastReceivedQueryId: -1
+  property int actId: 0
+  property var currentItems: []
+  property bool hasReceivedResults: false
+  property bool indexing: false
+  property int selectedIndex: 0
+  property bool userMovedSelection: false
+  property string actionError: ""
+  property var pendingActivation: null
+
+  // AI & Confirmation state
+  property var agents: []
+  property string currentAgent: ""
+  property string aiState: "idle" // idle | starting | ready | working | waiting | failed
+  property string aiError: ""
+  property string pendingAiDelta: ""
+  property var pendingConfirms: []
+  property var attachedFile: null
+  property bool aiOpenedOnService: false
+
+  readonly property var activeConfirm: pendingConfirms.length > 0 ? pendingConfirms[0] : null
+  readonly property bool hasUnfinishedAi: aiState === "working" || aiState === "waiting" || aiState === "starting" || pendingConfirms.length > 0
+
+  width: root.maxCardWidth
+  height: Math.min(
+    root.maxCardHeight,
+    mainColumn.implicitHeight + root.contentTopInset + root.contentBottomInset
+  )
+  radius: root.cornerRadius
+  color: root.background
+  borderSpec: Border.surfaceSpec("menu", "border", root.borderColor, Math.max(1, Style.space(2)))
+  padding: root.contentMargin
+  clip: true
+
+  Behavior on height {
+    NumberAnimation {
+      duration: root.opened ? Style.duration(150) : 0
+      easing.type: Easing.Bezier
+      easing.bezierCurve: Style.easeOut
+    }
+  }
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  ListModel { id: resultsModel }
+  ListModel { id: aiEntriesModel }
+
+  function onOpened() {
+    root.actionError = ""
+    root.cancelPendingActivation()
+    if (root.hasUnfinishedAi) {
+      root.mode = "ai"
+      Qt.callLater(function() {
+        if (root.activeConfirm) confirmPanel.restartGuard()
+        else aiConv.focusInput()
+      })
+    } else {
+      root.mode = "search"
+      root.userMovedSelection = false
+      root.selectedIndex = 0
+      if (root.serviceConnected) root.sendQuery(searchInput.text)
+      Qt.callLater(function() {
+        searchInput.forceActiveFocus()
+        searchInput.selectAll()
+      })
+    }
+  }
+
+  function setSearchText(text) {
+    searchInput.text = String(text || "")
+  }
+
+  function sendJson(obj) {
+    if (!socket.connected) return false
+    socket.write(JSON.stringify(obj) + "\n")
+    socket.flush()
+    return true
+  }
+
+  function sendQuery(text) {
+    if (!root.opened || !root.serviceConnected) return
+    root.queryId += 1
+    sendJson({ op: "query", id: root.queryId, q: String(text || ""), limit: 12 })
+  }
+
+  function cancelPendingActivation() {
+    root.pendingActivation = null
+    pendingActivationTimer.stop()
+  }
+
+  function agentDisplayName(agent) {
+    if (!agent) return strings.t("search.askGeneric")
+    return agent.charAt(0).toUpperCase() + agent.slice(1)
+  }
+
+  function resolveAppIcon(icon) {
+    var val = String(icon || "")
+    if (!val) return ""
+    if (val.charAt(0) === "/") return Util.fileUrl(val)
+    return Quickshell.iconPath(val, true)
+  }
+
+  function formatItemDate(unixSeconds) {
+    var info = Logic.relativeDateInfo(unixSeconds)
+    if (info.kind === "none") return ""
+    if (info.kind === "today") return strings.t("date.today")
+    if (info.kind === "yesterday") return strings.t("date.yesterday")
+    if (info.kind === "days") return strings.t("date.days").arg(Commons.I18n.formatNumber(info.days))
+    var d = new Date(Number(unixSeconds) * 1000)
+    return d.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)
+  }
+
+  function buildSearchFooterHints() {
+    if (resultsModel.count === 0 || root.selectedIndex < 0 || root.selectedIndex >= resultsModel.count) {
+      return strings.t("hint.tabAskAi") + " · " + strings.t("hint.escClose")
+    }
+    var row = resultsModel.get(root.selectedIndex)
+    if (!row) {
+      return strings.t("hint.tabAskAi") + " · " + strings.t("hint.escClose")
+    }
+    if (row.rowType === "ask") {
+      return strings.t("hint.enterAsk") + " · " + strings.t("hint.escClear")
+    }
+    var actions = []
+    try { actions = JSON.parse(row.actionsJson || "[]") } catch (e) { actions = [] }
+
+    var hints = [strings.t("hint.enterOpen")]
+    var hasTextSelection = searchInput.selectedText.length > 0
+    if (actions.indexOf("reveal") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlEnterReveal"))
+    if (!hasTextSelection && actions.indexOf("copy-path") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlCCopyPath"))
+    else if (actions.indexOf("copy-file") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlShiftCCopyFile"))
+    else if (actions.indexOf("terminal") !== -1 && hints.length < 3) hints.push(strings.t("hint.ctrlTTerminal"))
+
+    hints.push(strings.t("hint.tabAsk"))
+    return hints.slice(0, 4).join(" · ")
+  }
+
+  function rebuildRowsModel() {
+    var rows = []
+    var q = String(searchInput.text || "").replace(/^\s+|\s+$/g, "")
+    for (var i = 0; i < root.currentItems.length; i++) {
+      var it = root.currentItems[i]
+      rows.push({
+        rowType: "item",
+        itemId: it.id,
+        kind: it.kind,
+        title: it.title,
+        subtitle: it.subtitle,
+        icon: it.icon,
+        matchesJson: JSON.stringify(it.matches || []),
+        actionsJson: JSON.stringify(it.actions || []),
+        modified: it.modified !== null && it.modified !== undefined ? it.modified : -1,
+        drive: it.drive || ""
+      })
+    }
+    if (q.length > 0) {
+      rows.push({
+        rowType: "ask",
+        itemId: "",
+        kind: "ask",
+        title: strings.t("search.askRow").arg(agentDisplayName(root.currentAgent)).arg(q),
+        subtitle: "",
+        icon: "",
+        matchesJson: "[]",
+        actionsJson: "[]",
+        modified: -1,
+        drive: ""
+      })
+    }
+
+    var common = Math.min(resultsModel.count, rows.length)
+    for (var k = 0; k < common; k++) {
+      resultsModel.set(k, rows[k])
+    }
+    if (resultsModel.count > rows.length) {
+      resultsModel.remove(rows.length, resultsModel.count - rows.length)
+    } else {
+      for (var m = common; m < rows.length; m++) {
+        resultsModel.append(rows[m])
+      }
+    }
+
+    if (resultsModel.count === 0) {
+      root.selectedIndex = 0
+    } else if (root.selectedIndex >= resultsModel.count) {
+      root.selectedIndex = resultsModel.count - 1
+    } else if (root.selectedIndex < 0) {
+      root.selectedIndex = 0
+    }
+  }
+
+  function moveSelection(delta) {
+    var count = resultsModel.count
+    if (count === 0) return
+    pointerGate.reset()
+    root.userMovedSelection = true
+    var next = root.selectedIndex + delta
+    if (next < 0) next = 0
+    if (next >= count) next = count - 1
+    root.selectedIndex = next
+    resultsList.positionViewAtIndex(next, ListView.Contain)
+  }
+
+  function requestActivateSelected(actionOverride) {
+    if (root.lastReceivedQueryId < root.queryId) {
+      root.pendingActivation = { actionOverride: actionOverride }
+      pendingActivationTimer.restart()
+      return
+    }
+    root.activateRow(root.selectedIndex, actionOverride)
+  }
+
+  function activateRow(index, actionOverride) {
+    if (index < 0 || index >= resultsModel.count) return
+    var row = resultsModel.get(index)
+    if (!row) return
+
+    if (row.rowType === "ask") {
+      var q = String(searchInput.text || "").replace(/^\s+|\s+$/g, "")
+      root.enterAiMode(q, true, null)
+      return
+    }
+
+    var actions = []
+    try { actions = JSON.parse(row.actionsJson || "[]") } catch (e) { actions = [] }
+    var action = actionOverride || (actions.length > 0 ? actions[0] : "open")
+    if (actions.length > 0 && actions.indexOf(action) === -1 && !actionOverride) {
+      action = actions[0]
+    }
+    root.actId += 1
+    root.actionError = ""
+    sendJson({ op: "act", id: root.actId, item: row.itemId, action: action })
+  }
+
+  function enterAiMode(initialText, sendNow, fileToAttach) {
+    root.cancelPendingActivation()
+    root.mode = "ai"
+    root.actionError = ""
+    root.attachedFile = fileToAttach || null
+
+    if (!root.aiOpenedOnService && root.serviceConnected) {
+      root.aiOpenedOnService = true
+      sendJson({ op: "ai.open", agent: root.currentAgent || null })
+    }
+
+    if (sendNow && initialText && initialText.length > 0) {
+      sendAiMessage(initialText)
+      aiConv.setDraftText("")
+    } else if (initialText && initialText.length > 0) {
+      aiConv.setDraftText(initialText)
+    }
+
+    Qt.callLater(function() {
+      if (root.activeConfirm) confirmPanel.restartGuard()
+      else aiConv.focusInput()
+    })
+  }
+
+  function handleTabToAi() {
+    if (root.activeConfirm) {
+      root.enterAiMode("", false, null)
+      return
+    }
+    var q = String(searchInput.text || "").replace(/^\s+|\s+$/g, "")
+    var fileToAttach = null
+    if (root.userMovedSelection && root.selectedIndex >= 0 && root.selectedIndex < resultsModel.count) {
+      var row = resultsModel.get(root.selectedIndex)
+      if (row && row.rowType === "item" && (row.kind === "file" || row.kind === "folder")) {
+        fileToAttach = { id: row.itemId, title: row.title, subtitle: row.subtitle }
+      }
+    }
+    root.enterAiMode(q, false, fileToAttach)
+  }
+
+  function pushAiEntry(type, stepId, kind, detail, status, text) {
+    aiEntriesModel.append({
+      entryType: type,
+      stepId: stepId || "",
+      kind: kind || "",
+      detail: detail || "",
+      status: status || "",
+      text: text || ""
+    })
+  }
+
+  function sendAiMessage(text) {
+    var clean = String(text || "").replace(/^\s+|\s+$/g, "")
+    if (!clean) return
+    root.flushAiDelta()
+    if (!root.aiOpenedOnService && root.serviceConnected) {
+      root.aiOpenedOnService = true
+      sendJson({ op: "ai.open", agent: root.currentAgent || null })
+    }
+    var ctx = root.attachedFile ? [root.attachedFile.id] : []
+    root.pushAiEntry("user", "", "", "", "", clean)
+    root.attachedFile = null
+    sendJson({ op: "ai.send", text: clean, context: ctx })
+  }
+
+  function switchAgent() {
+    if (root.agents.length < 2) return
+    root.pendingAiDelta = ""
+    deltaFlushTimer.stop()
+    var idx = root.agents.indexOf(root.currentAgent)
+    var nextAgent = root.agents[(idx + 1) % root.agents.length]
+    root.currentAgent = nextAgent
+    aiEntriesModel.clear()
+    root.pendingConfirms = []
+    root.aiError = ""
+    root.aiOpenedOnService = true
+    sendJson({ op: "ai.open", agent: nextAgent })
+  }
+
+  function appendAssistantDelta(delta) {
+    if (!delta) return
+    root.pendingAiDelta += delta
+    if (!deltaFlushTimer.running) deltaFlushTimer.start()
+  }
+
+  function flushAiDelta() {
+    deltaFlushTimer.stop()
+    if (!root.pendingAiDelta) return
+    var chunk = root.pendingAiDelta
+    root.pendingAiDelta = ""
+    var count = aiEntriesModel.count
+    if (count > 0 && aiEntriesModel.get(count - 1).entryType === "assistant") {
+      var prev = aiEntriesModel.get(count - 1).text
+      aiEntriesModel.setProperty(count - 1, "text", prev + chunk)
+    } else {
+      root.pushAiEntry("assistant", "", "", "", "", chunk)
+    }
+  }
+
+  function upsertStep(step) {
+    root.flushAiDelta()
+    for (var i = aiEntriesModel.count - 1; i >= 0; i--) {
+      var row = aiEntriesModel.get(i)
+      if (row.entryType === "step" && row.stepId === step.id) {
+        aiEntriesModel.set(i, {
+          entryType: "step",
+          stepId: step.id,
+          kind: step.kind,
+          detail: step.detail,
+          status: step.status,
+          text: ""
+        })
+        return
+      }
+    }
+    root.pushAiEntry("step", step.id, step.kind, step.detail, step.status, "")
+  }
+
+  function handleServerLine(line) {
+    var ev = Logic.parseServerEvent(line)
+    if (!ev) return
+
+    if (ev.ev === "hello") {
+      root.agents = ev.agents
+      if (ev.agent) root.currentAgent = ev.agent
+      else if (ev.agents.length > 0) root.currentAgent = ev.agents[0]
+      if (root.opened && root.mode === "search") {
+        root.sendQuery(searchInput.text)
+      }
+    } else if (ev.ev === "results") {
+      if (ev.id < root.lastReceivedQueryId) return
+      root.lastReceivedQueryId = ev.id
+      root.hasReceivedResults = true
+      root.indexing = ev.indexing
+      root.currentItems = ev.items
+      root.selectedIndex = 0
+      root.userMovedSelection = false
+      root.rebuildRowsModel()
+      if (ev.id === root.queryId && root.pendingActivation !== null) {
+        var act = root.pendingActivation
+        root.cancelPendingActivation()
+        root.activateRow(root.selectedIndex, act.actionOverride)
+      }
+    } else if (ev.ev === "acted") {
+      if (ev.ok) {
+        root.actionError = ""
+        root.dismissRequested()
+      } else {
+        root.actionError = ev.error || "Action failed"
+      }
+    } else if (ev.ev === "error") {
+      root.actionError = ev.message
+    } else if (ev.ev === "ai.state") {
+      root.aiState = ev.state
+      if (ev.agent) root.currentAgent = ev.agent
+      root.aiError = ev.error || ""
+    } else if (ev.ev === "ai.snapshot") {
+      root.pendingAiDelta = ""
+      deltaFlushTimer.stop()
+      if (ev.agent) root.currentAgent = ev.agent
+      root.aiState = ev.state
+      aiEntriesModel.clear()
+      for (var s = 0; s < ev.entries.length; s++) {
+        var en = ev.entries[s]
+        if (en.type === "step") root.pushAiEntry("step", en.id, en.kind, en.detail, en.status, "")
+        else root.pushAiEntry(en.type, "", "", "", "", en.text)
+      }
+      root.pendingConfirms = ev.pending
+      root.aiOpenedOnService = true
+    } else if (ev.ev === "ai.text") {
+      root.appendAssistantDelta(ev.delta)
+    } else if (ev.ev === "ai.step") {
+      root.upsertStep(ev)
+    } else if (ev.ev === "ai.confirm") {
+      root.flushAiDelta()
+      var nextPending = root.pendingConfirms.slice()
+      nextPending.push(ev)
+      root.pendingConfirms = nextPending
+      if (root.opened && root.mode === "ai") {
+        Qt.callLater(function() { confirmPanel.restartGuard() })
+      }
+    } else if (ev.ev === "ai.resolved") {
+      var filtered = []
+      for (var i = 0; i < root.pendingConfirms.length; i++) {
+        if (root.pendingConfirms[i].request !== ev.request) filtered.push(root.pendingConfirms[i])
+      }
+      root.pendingConfirms = filtered
+      if (root.opened && root.mode === "ai" && filtered.length === 0) {
+        Qt.callLater(function() { aiConv.focusInput() })
+      }
+    } else if (ev.ev === "ai.done") {
+      root.flushAiDelta()
+      root.aiState = "ready"
+    }
+  }
+
+  Timer {
+    id: deltaFlushTimer
+    interval: 50
+    repeat: false
+    onTriggered: root.flushAiDelta()
+  }
+
+  Timer {
+    id: pendingActivationTimer
+    interval: 300
+    repeat: false
+    onTriggered: root.pendingActivation = null
+  }
+
+  Socket {
+    id: socket
+    path: root.socketPath
+
+    onConnectionStateChanged: {
+      if (connected) {
+        root.serviceConnected = true
+        root.reconnectAttempt = 0
+        reconnectTimer.stop()
+        root.sendJson({ op: "hello", v: Logic.PROTO_VERSION })
+      } else {
+        root.serviceConnected = false
+        root.aiOpenedOnService = false
+        reconnectTimer.interval = Logic.nextBackoffMs(root.reconnectAttempt)
+        root.reconnectAttempt += 1
+        reconnectTimer.restart()
+      }
+    }
+
+    parser: SplitParser {
+      onRead: function(line) {
+        root.handleServerLine(line)
+      }
+    }
+  }
+
+  Timer {
+    id: reconnectTimer
+    repeat: false
+    onTriggered: {
+      if (!socket.connected && root.socketPath) {
+        socket.connected = true
+      }
+    }
+  }
+
+  Component.onCompleted: {
+    if (root.socketPath) socket.connected = true
+  }
+
+  PointerMoveGate {
+    id: pointerGate
+    referenceItem: root
+  }
+
+  MouseArea { anchors.fill: parent; onClicked: {} }
+
+  Column {
+    id: mainColumn
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.top: parent.top
+    anchors.topMargin: root.contentTopInset
+    anchors.leftMargin: root.contentLeftInset
+    anchors.rightMargin: root.contentRightInset
+    spacing: Style.spacing.md
+
+    // Service disconnected banner
+    Rectangle {
+      visible: !root.serviceConnected
+      width: parent.width
+      height: disconnectedCol.implicitHeight + Style.spacing.sm * 2
+      color: Util.alpha(root.urgent, 0.14)
+      border.color: Util.alpha(root.urgent, 0.5)
+      border.width: 1
+      radius: Math.min(Style.cornerRadius, Style.space(6))
+
+      Column {
+        id: disconnectedCol
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.margins: Style.spacing.sm
+        spacing: Style.spacing.xxs
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("service.disconnected")
+          color: root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: true
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("service.retrying")
+          color: root.secondaryText
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+
+    // Non-stealing confirmation notice when typing in search mode
+    Rectangle {
+      visible: root.mode === "search" && root.activeConfirm !== null
+      width: parent.width
+      height: noticeText.implicitHeight + Style.spacing.sm * 2
+      color: Util.alpha(root.activeConfirm && root.activeConfirm.danger ? root.urgent : root.accent, 0.14)
+      border.color: root.activeConfirm && root.activeConfirm.danger ? root.urgent : root.accent
+      border.width: 1
+      radius: Math.min(Style.cornerRadius, Style.space(6))
+
+      Text {
+        id: noticeText
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.margins: Style.spacing.sm
+        textFormat: Text.PlainText
+        text: root.activeConfirm
+          ? strings.t("confirm.noticeBanner").arg(strings.t("step.kind." + root.activeConfirm.kind))
+          : ""
+        color: root.activeConfirm && root.activeConfirm.danger ? root.urgent : root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+        elide: Text.ElideRight
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.enterAiMode("", false, null)
+      }
+    }
+
+    // SEARCH MODE
+    Column {
+      id: searchModeCol
+      visible: root.mode === "search"
+      width: parent.width
+      spacing: Style.spacing.md
+
+      // Search Input Row
+      Row {
+        width: parent.width
+        height: Style.space(36)
+        spacing: Style.spacing.md
+
+        Feather {
+          width: Style.space(18)
+          height: Style.space(18)
+          color: root.foreground
+          accentColor: root.accent
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Item {
+          width: parent.width - Style.space(18) - Style.spacing.md - (indexingPill.visible ? indexingPill.implicitWidth + Style.spacing.md : 0)
+          height: parent.height
+          anchors.verticalCenter: parent.verticalCenter
+
+          Text {
+            visible: searchInput.length === 0
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("search.placeholder")
+            color: root.secondaryText
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.heading + 2
+            elide: Text.ElideRight
+          }
+
+          TextInput {
+            id: searchInput
+            anchors.fill: parent
+            verticalAlignment: TextInput.AlignVCenter
+            color: root.foreground
+            selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+            selectedTextColor: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.heading + 2
+            clip: true
+            selectByMouse: true
+            Accessible.role: Accessible.EditableText
+            Accessible.name: strings.t("a11y.searchInput")
+
+            onTextChanged: {
+              if (!root.opened || root.mode !== "search") return
+              root.cancelPendingActivation()
+              root.actionError = ""
+              root.userMovedSelection = false
+              root.selectedIndex = 0
+              root.rebuildRowsModel()
+              root.sendQuery(text)
+            }
+
+            Keys.priority: Keys.BeforeItem
+            Keys.onPressed: function(event) {
+              var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+              var shift = (event.modifiers & Qt.ShiftModifier) !== 0
+
+              if (event.key === Qt.Key_Escape) {
+                root.cancelPendingActivation()
+                if (root.actionError) root.actionError = ""
+                else if (searchInput.text.length > 0) searchInput.text = ""
+                else root.dismissRequested()
+                event.accepted = true
+              } else if (event.key === Qt.Key_Down || (ctrl && event.key === Qt.Key_N)) {
+                root.moveSelection(1)
+                event.accepted = true
+              } else if (event.key === Qt.Key_Up || (ctrl && event.key === Qt.Key_P)) {
+                root.moveSelection(-1)
+                event.accepted = true
+              } else if (event.key === Qt.Key_PageDown) {
+                root.moveSelection(5)
+                event.accepted = true
+              } else if (event.key === Qt.Key_PageUp) {
+                root.moveSelection(-5)
+                event.accepted = true
+              } else if (event.key === Qt.Key_Tab) {
+                root.handleTabToAi()
+                event.accepted = true
+              } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                if (event.isAutoRepeat) {
+                  event.accepted = true
+                  return
+                }
+                if (ctrl) root.requestActivateSelected("reveal")
+                else root.requestActivateSelected(null)
+                event.accepted = true
+              } else if (ctrl && shift && event.key === Qt.Key_C) {
+                root.requestActivateSelected("copy-file")
+                event.accepted = true
+              } else if (ctrl && !shift && event.key === Qt.Key_C && searchInput.selectedText.length === 0) {
+                root.requestActivateSelected("copy-path")
+                event.accepted = true
+              } else if (ctrl && event.key === Qt.Key_T) {
+                root.requestActivateSelected("terminal")
+                event.accepted = true
+              }
+            }
+          }
+        }
+
+        Text {
+          id: indexingPill
+          visible: root.indexing && root.serviceConnected
+          textFormat: Text.PlainText
+          text: strings.t("search.indexing")
+          color: root.accent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          anchors.verticalCenter: parent.verticalCenter
+        }
+      }
+
+      // Hairline separator between search field and results
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Util.alpha(root.foreground, 0.14)
+      }
+
+      // Action error banner
+      Text {
+        visible: root.actionError !== ""
+        width: parent.width
+        textFormat: Text.PlainText
+        text: root.actionError
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.Wrap
+      }
+
+      // Results list
+      ListView {
+        id: resultsList
+        visible: resultsModel.count > 0
+        width: parent.width
+        height: Math.min(Style.space(396), contentHeight)
+        model: resultsModel
+        reuseItems: true
+        clip: true
+        spacing: Style.spacing.xxs
+        boundsBehavior: Flickable.StopAtBounds
+        Accessible.role: Accessible.List
+        Accessible.name: strings.t("a11y.resultsList")
+
+        WheelHandler {
+          acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+          target: null
+          onWheel: function(event) {
+            pointerGate.reset()
+            Util.wheelScroll(resultsList, event, Style.space(48))
+          }
+        }
+
+        delegate: Rectangle {
+          id: rowDelegate
+          required property int index
+          required property string rowType
+          required property string itemId
+          required property string kind
+          required property string title
+          required property string subtitle
+          required property string icon
+          required property string matchesJson
+          required property string actionsJson
+          required property real modified
+          required property string drive
+
+          readonly property bool isSelected: index === root.selectedIndex
+          readonly property string resolvedIconUrl: rowType === "item" && kind === "app" ? root.resolveAppIcon(icon) : ""
+
+          width: resultsList.width
+          height: rowType === "ask" ? Style.space(40) : Style.space(48)
+          radius: Math.min(Style.cornerRadius, Style.space(6))
+          color: isSelected ? root.selectedBackground : "transparent"
+
+          Row {
+            anchors.fill: parent
+            anchors.leftMargin: Style.spacing.sm
+            anchors.rightMargin: Style.spacing.sm
+            spacing: Style.spacing.md
+
+            // Fixed 24px icon column
+            Item {
+              width: Style.space(24)
+              height: Style.space(24)
+              anchors.verticalCenter: parent.verticalCenter
+
+              Feather {
+                visible: rowDelegate.rowType === "ask"
+                anchors.centerIn: parent
+                width: Style.space(16)
+                height: Style.space(16)
+                color: rowDelegate.isSelected ? root.selectedText : root.foreground
+                accentColor: root.accent
+              }
+
+              Image {
+                id: appImg
+                visible: rowDelegate.rowType === "item" && rowDelegate.resolvedIconUrl !== "" && status === Image.Ready
+                anchors.fill: parent
+                source: rowDelegate.resolvedIconUrl
+                fillMode: Image.PreserveAspectFit
+                sourceSize.width: width * 2
+                sourceSize.height: height * 2
+                asynchronous: true
+              }
+
+              Text {
+                visible: rowDelegate.rowType === "item" && !appImg.visible
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: Logic.glyphForItem(rowDelegate.kind, rowDelegate.title)
+                color: rowDelegate.isSelected ? root.selectedText : root.accent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.iconLarge
+              }
+            }
+
+            // Title + elided folder/subtitle aligned to one grid
+            Column {
+              width: Math.max(0, parent.width - Style.space(24) - metaRow.implicitWidth - Style.spacing.md * (metaRow.visible ? 2 : 1))
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.spacing.xxs
+
+              Text {
+                width: parent.width
+                textFormat: rowDelegate.rowType === "item" ? Text.StyledText : Text.PlainText
+                text: rowDelegate.rowType === "item"
+                  ? Logic.formatHighlightedTitle(
+                      rowDelegate.title,
+                      JSON.parse(rowDelegate.matchesJson || "[]"),
+                      rowDelegate.isSelected ? root.selectedText : root.accent
+                    )
+                  : rowDelegate.title
+                color: rowDelegate.isSelected ? root.selectedText : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.subtitle
+                elide: Text.ElideRight
+              }
+
+              Text {
+                visible: rowDelegate.subtitle !== ""
+                width: parent.width
+                textFormat: Text.PlainText
+                text: rowDelegate.subtitle
+                color: rowDelegate.isSelected ? root.selectedText : root.secondaryText
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideMiddle
+              }
+            }
+
+            // Drive tag + date on the same line
+            Row {
+              id: metaRow
+              visible: rowDelegate.rowType === "item" && (rowDelegate.drive !== "" || rowDelegate.modified >= 0)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.spacing.sm
+
+              Rectangle {
+                visible: rowDelegate.drive !== ""
+                width: driveText.implicitWidth + Style.spacing.sm * 2
+                height: driveText.implicitHeight + Style.spacing.xxs * 2
+                radius: Math.min(Style.cornerRadius, Style.space(4))
+                color: Util.alpha(rowDelegate.isSelected ? root.selectedText : root.accent, 0.14)
+                border.color: Util.alpha(rowDelegate.isSelected ? root.selectedText : root.accent, 0.35)
+                border.width: 1
+                anchors.verticalCenter: parent.verticalCenter
+
+                Text {
+                  id: driveText
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: rowDelegate.drive
+                  color: rowDelegate.isSelected ? root.selectedText : root.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              Text {
+                visible: rowDelegate.modified >= 0
+                textFormat: Text.PlainText
+                text: rowDelegate.modified >= 0 ? root.formatItemDate(rowDelegate.modified) : ""
+                color: rowDelegate.isSelected ? root.selectedText : root.secondaryText
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+          }
+
+          MouseArea {
+            id: rowMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onPositionChanged: function(mouse) {
+              if (!pointerGate.moved(rowMouse, mouse)) return
+              root.selectedIndex = rowDelegate.index
+              root.userMovedSelection = true
+            }
+            onClicked: {
+              root.selectedIndex = rowDelegate.index
+              root.activateRow(rowDelegate.index, null)
+            }
+          }
+        }
+      }
+
+      // Empty / No results message when connected and no rows
+      Text {
+        visible: root.serviceConnected && resultsModel.count === 0 && root.hasReceivedResults
+        width: parent.width
+        textFormat: Text.PlainText
+        text: searchInput.text.trim().length > 0
+          ? strings.t("search.noResults").arg(searchInput.text.trim())
+          : strings.t("search.empty")
+        color: root.secondaryText
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+      }
+    }
+
+    // AI MODE
+    AiConversation {
+      id: aiConv
+      visible: root.mode === "ai"
+      width: parent.width
+      maxTranscriptHeight: root.activeConfirm !== null ? Style.space(140) : Style.space(300)
+      strings: strings
+      entriesModel: aiEntriesModel
+      aiState: root.aiState
+      aiError: root.aiError
+      currentAgent: root.currentAgent
+      agents: root.agents
+      attachedFile: root.attachedFile
+      hasConfirmation: root.activeConfirm !== null
+      foreground: root.foreground
+      accent: root.accent
+      urgent: root.urgent
+      secondaryText: root.secondaryText
+      fontFamily: root.fontFamily
+
+      onSendRequested: function(text) { root.sendAiMessage(text) }
+      onStopRequested: { root.sendJson({ op: "ai.stop" }) }
+      onNewConversationRequested: {
+        root.pendingAiDelta = ""
+        deltaFlushTimer.stop()
+        aiEntriesModel.clear()
+        root.pendingConfirms = []
+        root.attachedFile = null
+        root.aiError = ""
+        root.sendJson({ op: "ai.new" })
+      }
+      onSwitchAgentRequested: { root.switchAgent() }
+      onDetachFileRequested: { root.attachedFile = null }
+      onBackToSearchRequested: {
+        root.mode = "search"
+        Qt.callLater(function() { searchInput.forceActiveFocus() })
+      }
+    }
+
+    // CONFIRMATION PANEL (one at a time)
+    ConfirmPanel {
+      id: confirmPanel
+      visible: root.mode === "ai" && root.activeConfirm !== null
+      width: parent.width
+      confirmData: root.activeConfirm
+      strings: strings
+      foreground: root.foreground
+      accent: root.accent
+      urgent: root.urgent
+      secondaryText: root.secondaryText
+      fontFamily: root.fontFamily
+
+      onDecided: function(requestId, allow) {
+        root.sendJson({ op: "ai.decide", request: requestId, allow: allow })
+        var next = []
+        for (var i = 0; i < root.pendingConfirms.length; i++) {
+          if (root.pendingConfirms[i].request !== requestId) next.push(root.pendingConfirms[i])
+        }
+        root.pendingConfirms = next
+        if (next.length === 0) {
+          Qt.callLater(function() { aiConv.focusInput() })
+        }
+      }
+    }
+
+    // Quiet single-line contextual footer
+    Text {
+      width: parent.width
+      textFormat: Text.PlainText
+      text: {
+        if (root.mode === "ai") {
+          return root.activeConfirm ? strings.t("hints.confirm") : strings.t("hints.ai")
+        }
+        return root.buildSearchFooterHints()
+      }
+      color: root.secondaryText
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      maximumLineCount: 1
+      elide: Text.ElideRight
+    }
+  }
+}
