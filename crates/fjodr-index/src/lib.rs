@@ -44,7 +44,7 @@ pub struct Hit {
     pub modified: i64,
     /// Comparable between segments; higher is better.
     pub score: i32,
-    /// Matched byte ranges of the file name (lossy UTF-8 form).
+    /// Matched half-open byte ranges of the file name (lossy UTF-8 form).
     pub matches: Vec<(u32, u32)>,
 }
 
@@ -84,6 +84,7 @@ impl Index {
         })
     }
 
+    /// Entries in the immutable scan, before pending changes.
     pub fn len(&self) -> u64 {
         self.segment.n as u64
     }

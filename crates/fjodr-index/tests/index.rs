@@ -54,7 +54,7 @@ fn remount_fold_ranges_and_unusual_bytes() {
     assert_eq!(hits[0].matches, vec![(0, 8)]);
     assert_eq!(hits[0].size, 3);
     assert_eq!(old.search("vivo/canci", 5).len(), 1);
-    assert_eq!(old.search("cancoin", 5).len(), 0);
+    assert_eq!(old.search("cancoin", 5).len(), 1);
     assert_eq!(old.search("cancian", 5).len(), 1);
     assert_eq!(
         new.search("bad", 1)[0].path.as_os_str().as_bytes(),
@@ -191,4 +191,58 @@ fn randomized_against_naive() {
         let actual = hits.into_iter().map(|h| h.path).collect::<BTreeSet<_>>();
         assert_eq!(expected, actual, "{q}");
     }
+}
+
+#[test]
+fn structural_validation_even_with_correct_checksum() {
+    let t = Tree::new();
+    t.add("folder/child");
+    drop(t.scan());
+    let file = t.0.join("index");
+    let bytes = fs::read(&file).unwrap();
+    let offset = |section: usize| {
+        let start = 12 + section * 8;
+        u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()) as usize
+    };
+    for (pos, value) in [
+        (12, 0),
+        (offset(0), 0),
+        (offset(5), u32::MAX),
+        (offset(8), u32::MAX),
+        (offset(9), u32::MAX),
+        (offset(10) + 4, u32::MAX),
+    ] {
+        let mut damaged = bytes.clone();
+        damaged[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+        damaged[108..112].fill(0);
+        let crc = crc32fast::hash(&damaged);
+        damaged[108..112].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&file, damaged).unwrap();
+        assert!(Index::open(&file, &t.0).is_err());
+    }
+}
+
+#[test]
+fn exclusions_follow_file_identity_and_search_is_shared() {
+    let t = Tree::new();
+    let original = t.add("original");
+    fs::hard_link(&original, t.0.join("alias")).unwrap();
+    t.add("keep");
+    let out = t.0.join("index");
+    let stats = scan(
+        &t.0,
+        &out,
+        &ScanOptions {
+            exclude_paths: vec![original],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.entries, 1);
+    let index = Index::open(&out, &t.0).unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(index.search("keep", 1).len(), 1));
+        }
+    });
 }

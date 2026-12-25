@@ -10,21 +10,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Multiword searches check each anchor once after exact matches. A folder
+// constraint may otherwise force a full traversal at each match level.
+const ANY: i32 = -1;
 const TIER: i32 = 350_000_000;
 fn grade(name: &str, w: &str) -> i32 {
     if name == w {
         4
     } else if name.starts_with(w) {
         3
-    } else if name
-        .match_indices(w)
-        .any(|(i, _)| !name[..i].ends_with(char::is_alphanumeric))
-    {
-        2
-    } else if name.contains(w) {
-        1
     } else {
-        0
+        let mut result = 0;
+        for (i, _) in name.match_indices(w) {
+            if !name[..i].ends_with(char::is_alphanumeric) {
+                return 2;
+            }
+            result = 1;
+        }
+        result
     }
 }
 fn ranges(raw: &str, words: &[&str]) -> Vec<(u32, u32)> {
@@ -66,6 +69,7 @@ struct Query<'a> {
     limit: usize,
     hits: Vec<Hit>,
     folders: HashMap<(u32, usize), bool>,
+    prefix_done: bool,
 }
 impl Query<'_> {
     fn path(&self, mut id: u32) -> PathBuf {
@@ -130,7 +134,7 @@ impl Query<'_> {
         let mut best = 0;
         let mut path = None;
         if tier != 0 {
-            for k in 0..self.words.len() {
+            for k in (anchor..self.words.len()).chain(0..anchor) {
                 let w = self.words[k];
                 let g = if w.contains('/') {
                     let p = path.get_or_insert_with(|| self.path(id));
@@ -141,7 +145,7 @@ impl Query<'_> {
                 } else {
                     grade(name, w)
                 };
-                if k == anchor && g != tier {
+                if k == anchor && (g == 0 || (tier != ANY && g != tier)) {
                     return;
                 }
                 if g == 0 && !self.folder(s.parent(id), k) {
@@ -149,7 +153,7 @@ impl Query<'_> {
                 }
                 best = best.max(g);
             }
-            if best != tier {
+            if tier != ANY && best != tier {
                 return;
             }
         }
@@ -169,8 +173,9 @@ impl Query<'_> {
     fn candidates(&mut self, k: usize, tier: i32) {
         let s = &self.index.segment;
         let w = self.words[k];
-        let stop = |q: &Self, id| q.full(tier * TIER + s.rank(id));
-        if w.contains('/') && tier != 1 {
+        let ceiling = if tier == ANY { 3 } else { tier };
+        let stop = |q: &Self, id| q.full(ceiling * TIER + s.rank(id));
+        if w.contains('/') && tier > 1 {
             return;
         }
         let suffix = w.rsplit('/').next().unwrap();
@@ -194,19 +199,33 @@ impl Query<'_> {
                     hi = mid
                 }
             }
-            for i in lo..s.n {
-                let id = s.sorted(i);
-                if !s.name(id).starts_with(w) {
-                    break;
+            // Small prefix ranges fit in one pass. Broad prefixes use
+            // the start postings in rank order instead.
+            let mut end = lo;
+            while end < s.n && s.name(s.sorted(end)) == w {
+                let id = s.sorted(end);
+                if stop(self, id) {
+                    return;
                 }
-                if s.name(id) != w || stop(self, id) {
-                    break;
+                self.check(id, k, 4);
+                end += 1;
+            }
+            if self.words.len() == 1 {
+                let probe = end.saturating_add(32);
+                if probe >= s.n || !s.name(s.sorted(probe)).starts_with(w) {
+                    self.prefix_done = true;
+                    for i in end..probe.min(s.n) {
+                        let id = s.sorted(i);
+                        if !s.name(id).starts_with(w) {
+                            break;
+                        }
+                        self.check(id, k, 3);
+                    }
                 }
-                self.check(id, k, tier);
             }
             return;
         }
-        let Some(mut lists) = lists(s, suffix, tier) else {
+        let Some(mut lists) = lists(s, suffix, tier.max(1)) else {
             return;
         };
         let Some((first, others)) = lists.split_first_mut() else {
@@ -305,7 +324,10 @@ fn similar(name: &str, w: &str) -> bool {
     fn prefix(mut a: impl Iterator<Item = char>, mut b: impl Iterator<Item = char>) -> bool {
         b.all(|c| a.next() == Some(c))
     }
-    prefix(skip_a.clone(), skip_b.clone()) || prefix(a, skip_b) || prefix(skip_a, b)
+    prefix(skip_a.clone(), skip_b.clone())
+        || prefix(a.clone(), skip_b.clone())
+        || prefix(skip_a.clone(), b.clone())
+        || (a.next() == skip_b.next() && b.next() == skip_a.next() && prefix(skip_a, skip_b))
 }
 pub fn run(index: &Index, query: &str, limit: usize) -> Vec<Hit> {
     let folded = fold(query);
@@ -320,10 +342,26 @@ pub fn run(index: &Index, query: &str, limit: usize) -> Vec<Hit> {
         limit,
         hits: vec![],
         folders: HashMap::new(),
+        prefix_done: false,
     };
     q.overlay(false);
-    for tier in (1..=4).rev() {
-        if q.full(tier * TIER + 310000000) {
+    if q.words.len() > 1
+        && q.words.iter().any(|w| {
+            !w.contains('/') && !q.root.contains(w) && lists(&index.segment, w, 1).is_none()
+        })
+    {
+        return q.hits;
+    }
+    let tiers: &[i32] = if q.words.len() > 1 {
+        &[4, ANY]
+    } else {
+        &[4, 3, 2, 1]
+    };
+    for &tier in tiers {
+        if tier == 3 && q.prefix_done {
+            continue;
+        }
+        if tier != ANY && q.full(tier * TIER + 310000000) {
             break;
         }
         for k in 0..q.words.len() {

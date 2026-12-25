@@ -38,12 +38,20 @@ fn synthetic(out: &Path) -> io::Result<()> {
 }
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.len() != 3 {
+        return Err(io::Error::other(
+            "usage: bench ROOT|--synthetic NEW_SEGMENT",
+        ));
+    }
     let root = Path::new(&args[1]);
     let out = Path::new(&args[2]);
+    if out.try_exists()? {
+        return Err(io::Error::other("output already exists"));
+    }
     let start = Instant::now();
     if root == Path::new("--synthetic") {
         synthetic(out)?
-    } else if root != Path::new("--reuse") {
+    } else {
         let stats = scan(
             root,
             out,
