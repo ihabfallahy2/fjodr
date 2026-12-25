@@ -1,21 +1,16 @@
 [Unit]
-Description=fjodr search and AI service
-Wants=graphical-session.target
+Description=fjodr search bar service
+PartOf=graphical-session.target
 After=graphical-session.target
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
+# No sandbox options and no Nice here: the programs opened from the bar and the AI agents are
+# children of the service and would inherit them. That would break sudo, pkexec and some apps.
 [Service]
-Type=simple
 ExecStart=%h/.local/bin/fjodr service
 Restart=on-failure
 RestartSec=2
-Nice=10
-NoNewPrivileges=true
-PrivateTmp=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-LockPersonality=true
-SystemCallArchitectures=native
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

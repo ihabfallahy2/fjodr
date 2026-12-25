@@ -34,7 +34,7 @@ while (($#)); do
   shift
 done
 
-for tool in systemctl omarchy grep sed rm mktemp chmod mv cp; do
+for tool in systemctl omarchy awk realpath rm mktemp chmod mv cp; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "uninstall.sh: required tool not found: $tool" >&2
     exit 1
@@ -62,6 +62,17 @@ SHORTCUT=$HYPR/fjodr.lua
 BINDINGS=$HYPR/bindings.lua
 LINE='pcall(dofile, os.getenv("HOME") .. "/.config/hypr/fjodr.lua")'
 
+# Takes our line out of the user's bindings, in place, also when the file is a link.
+remove_binding() {
+  [[ -f $BINDINGS ]] || return 0
+  local file tmp
+  file=$(realpath -- "$BINDINGS")
+  tmp=$(mktemp "$(dirname -- "$file")/.bindings.XXXXXX")
+  awk -v line="$LINE" '$0 != line' "$file" >"$tmp" &&
+    chmod --reference="$file" "$tmp" &&
+    mv -f "$tmp" "$file"
+}
+
 systemctl --user disable fjodr.service >/dev/null 2>&1 || true
 systemctl --user stop fjodr.service >/dev/null 2>&1 || true
 rm -f "$UNIT"
@@ -72,12 +83,7 @@ omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 rm -rf "$PLUGIN"
 
 rm -f "$SHORTCUT"
-if [[ -f $BINDINGS ]]; then
-  tmp=$(mktemp "$(dirname -- "$BINDINGS")/.bindings.XXXXXX")
-  sed "\|$LINE|d" "$BINDINGS" >"$tmp"
-  chmod --reference="$BINDINGS" "$tmp"
-  mv -f "$tmp" "$BINDINGS"
-fi
+remove_binding
 
 rm -f "$BINARY"
 

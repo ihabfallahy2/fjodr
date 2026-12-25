@@ -93,14 +93,17 @@ BACKUP=$(mktemp -d "${TMPDIR:-/tmp}/fjodr-install.XXXXXX")
 STAGING=$(mktemp -d "${TMPDIR:-/tmp}/fjodr-stage.XXXXXX")
 REPLACED=0
 ROLLBACK_PLUGIN_ENABLED=0
+SHORTCUT_ADDED=0
 
-snapshot_file() {
-  local source=$1
-  local name=$2
-  if [[ -e $source || -L $source ]]; then
-    mkdir -p "$BACKUP/$name"
-    cp -a "$source" "$BACKUP/$name/"
-  fi
+# Takes our line out of the user's bindings, in place, also when the file is a link.
+remove_binding() {
+  [[ -f $BINDINGS ]] || return 0
+  local file tmp
+  file=$(realpath -- "$BINDINGS")
+  tmp=$(mktemp "$(dirname -- "$file")/.bindings.XXXXXX")
+  awk -v line="$LINE" '$0 != line' "$file" >"$tmp" &&
+    chmod --reference="$file" "$tmp" &&
+    mv -f "$tmp" "$file"
 }
 
 rollback() {
@@ -128,17 +131,11 @@ rollback() {
     mkdir -p "$(dirname -- "$PLUGIN")"
     cp -a "$BACKUP/plugin/asirem.fjodr" "$PLUGIN"
   fi
+  omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 
-  rm -f "$SHORTCUT"
-  if [[ -e $BACKUP/shortcut/fjodr.lua ]]; then
-    mkdir -p "$(dirname -- "$SHORTCUT")"
-    cp -a "$BACKUP/shortcut/fjodr.lua" "$SHORTCUT"
-  fi
-
-  rm -f "$BINDINGS"
-  if [[ -e $BACKUP/bindings/bindings.lua ]]; then
-    mkdir -p "$(dirname -- "$BINDINGS")"
-    cp -a "$BACKUP/bindings/bindings.lua" "$BINDINGS"
+  if ((SHORTCUT_ADDED)); then
+    remove_binding
+    rm -f "$SHORTCUT"
   fi
 
   systemctl --user daemon-reload >/dev/null 2>&1 || true
@@ -153,12 +150,10 @@ rollback() {
 
 trap 'status=$?; if ((REPLACED)); then rollback; fi; rm -rf "$BACKUP" "$STAGING"; exit "$status"' EXIT
 
-mkdir -p "$BACKUP/binary" "$BACKUP/unit" "$BACKUP/plugin" "$BACKUP/shortcut" "$BACKUP/bindings"
+mkdir -p "$BACKUP/binary" "$BACKUP/unit" "$BACKUP/plugin"
 if [[ -e $BINARY || -L $BINARY ]]; then cp -a "$BINARY" "$BACKUP/binary/fjodr"; fi
 if [[ -e $UNIT || -L $UNIT ]]; then cp -a "$UNIT" "$BACKUP/unit/fjodr.service"; fi
 if [[ -d $PLUGIN || -L $PLUGIN ]]; then cp -a "$PLUGIN" "$BACKUP/plugin/asirem.fjodr"; fi
-snapshot_file "$SHORTCUT" "shortcut"
-snapshot_file "$BINDINGS" "bindings"
 
 REPLACED=1
 
@@ -183,7 +178,7 @@ mv "$plugin_tmp" "$PLUGIN"
 echo "Installed binary, systemd unit, and plugin."
 
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
-ROLLBACK_PLUGIN_ENABLED=1
+if [[ ! -e $BACKUP/plugin/asirem.fjodr ]]; then ROLLBACK_PLUGIN_ENABLED=1; fi
 omarchy plugin enable asirem.fjodr
 
 systemctl --user daemon-reload
@@ -199,6 +194,7 @@ else
   if ((shortcut_configured)); then
     echo "Shortcut unchanged: fjodr is already configured."
   elif "$BINARY" shortcut; then
+    SHORTCUT_ADDED=1
     echo "Shortcut set: ALT + SPACE."
   else
     echo "Shortcut not set: the keys are already in use."

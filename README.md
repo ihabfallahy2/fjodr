@@ -42,8 +42,10 @@ fjodr doctor
 
 ## Privacy
 
-Nothing leaves the computer except what you send to the chosen agent. The agent only sees
-files you attach or allow. Secret folders are not indexed. Every change asks for confirmation
+Nothing leaves the computer except what you send to the chosen agent. By itself, the agent
+only reads files you attach, system documentation, `/etc` and your Hyprland and Omarchy
+configuration; anything else asks you first, and secret files are refused. Secret folders are
+not indexed. Every change asks for confirmation
 first.
 
 ## Uninstall

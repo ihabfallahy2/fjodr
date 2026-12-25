@@ -34,7 +34,7 @@ case "${1:-}" in
     grep -Fqx "$line" "$dir/bindings.lua" || printf '%s\n' "$line" >>"$dir/bindings.lua"
     ;;
   status|doctor)
-    exit 0
+    exit "${FJODR_TEST_FAIL_STATUS:-0}"
     ;;
   *)
     exit 0
@@ -101,6 +101,26 @@ cleanup_target() {
 }
 trap 'cleanup_target; cleanup' EXIT
 
+# The user's own bindings live in a linked dotfile and must survive everything below.
+mkdir -p "$CONFIG/hypr" "$TMP/dotfiles"
+printf '%s\n' '-- mine' 'o.bind("SUPER + F1", "mine", "true")' >"$TMP/dotfiles/bindings.lua"
+ln -s "$TMP/dotfiles/bindings.lua" "$CONFIG/hypr/bindings.lua"
+cp "$TMP/dotfiles/bindings.lua" "$TMP/bindings.expected"
+bindings_untouched() {
+  test -L "$CONFIG/hypr/bindings.lua"
+  cmp "$TMP/bindings.expected" "$TMP/dotfiles/bindings.lua"
+}
+
+export FJODR_TEST_FAIL_STATUS=1
+if "$ROOT/install.sh" --prefix "$PREFIX" >/dev/null 2>&1; then
+  echo "install_test.sh: expected a failure when the service does not answer" >&2
+  exit 1
+fi
+unset FJODR_TEST_FAIL_STATUS
+bindings_untouched
+test ! -e "$PREFIX/.local/bin/fjodr"
+test ! -e "$CONFIG/hypr/fjodr.lua"
+
 "$ROOT/install.sh" --prefix "$PREFIX"
 
 test -x "$PREFIX/.local/bin/fjodr"
@@ -134,8 +154,6 @@ test ! -e "$PREFIX/.local/bin/fjodr"
 test ! -e "$PREFIX/.config/systemd/user/fjodr.service"
 test ! -e "$CONFIG/omarchy/plugins/asirem.fjodr"
 test ! -e "$CONFIG/hypr/fjodr.lua"
-if [[ -f $CONFIG/hypr/bindings.lua ]]; then
-  ! grep -Fq 'pcall(dofile, os.getenv("HOME") .. "/.config/hypr/fjodr.lua")' "$CONFIG/hypr/bindings.lua"
-fi
+bindings_untouched
 
 echo "All fjodr install tests passed."
