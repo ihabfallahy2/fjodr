@@ -175,4 +175,13 @@ assert.strictEqual(
   assert.deepStrictEqual(L.relativeDateInfo(sec(10), base), { kind: "absolute", days: 10 });
 }
 
+// 8. conversationIsOld
+{
+  const min = 60 * 1000;
+  assert.strictEqual(L.conversationIsOld(4, false, 0, 11 * min), true);
+  assert.strictEqual(L.conversationIsOld(4, false, 5 * min, 11 * min), false);
+  assert.strictEqual(L.conversationIsOld(4, true, 0, 11 * min), false);
+  assert.strictEqual(L.conversationIsOld(0, false, 0, 11 * min), false);
+}
+
 console.log("All FjodrLogic tests passed.");

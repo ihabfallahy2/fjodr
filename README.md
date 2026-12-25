@@ -23,7 +23,11 @@ enables them, and starts the service. Codex also needs `bubblewrap`. Re-running 
 - **Up/Down** or **Ctrl+P/Ctrl+N**: move through results
 - **Enter**: open the selected result or send an AI message
 - **Tab**: switch to AI mode
+- **Ctrl+L**: start a new conversation
 - **Esc**: clear the search or close fjodr
+
+A question asked from the search continues the last conversation for 10 minutes. After that it
+starts a new one.
 
 Run `fjodr shortcut` to set or change the shortcut. The default is `ALT + SPACE`.
 

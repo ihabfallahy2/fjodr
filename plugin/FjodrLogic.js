@@ -527,8 +527,16 @@ function nextBackoffMs(attempt) {
   return Math.min(10000, ms)
 }
 
+var CONVERSATION_KEEP_MS = 10 * 60 * 1000
+
+// An unfinished conversation is never old: it can hold a question that waits for an answer.
+function conversationIsOld(entries, unfinished, lastActivityMs, nowMs) {
+  return entries > 0 && !unfinished && nowMs - lastActivityMs > CONVERSATION_KEEP_MS
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    conversationIsOld: conversationIsOld,
     PROTO_VERSION: PROTO_VERSION,
     MAX_DETAIL_LEN: MAX_DETAIL_LEN,
     MAX_REASON_LEN: MAX_REASON_LEN,

@@ -63,6 +63,8 @@ BorderSurface {
   property bool aiOpenedOnService: false
 
   readonly property var activeConfirm: pendingConfirms.length > 0 ? pendingConfirms[0] : null
+  // When the last question or answer happened. 0 for a conversation from an earlier shell.
+  property double lastAiActivity: 0
   readonly property bool hasUnfinishedAi: aiState === "working" || aiState === "waiting" || aiState === "starting" || pendingConfirms.length > 0
 
   width: root.maxCardWidth
@@ -282,8 +284,21 @@ BorderSurface {
     sendJson({ op: "act", id: root.actId, item: row.itemId, action: action })
   }
 
+  function newConversation() {
+    root.pendingAiDelta = ""
+    deltaFlushTimer.stop()
+    aiEntriesModel.clear()
+    root.pendingConfirms = []
+    root.aiError = ""
+    root.sendJson({ op: "ai.new" })
+  }
+
   function enterAiMode(initialText, sendNow, fileToAttach) {
     root.cancelPendingActivation()
+    // A question asked from the search is a new subject once the last answer is old.
+    if (root.mode === "search" && Logic.conversationIsOld(aiEntriesModel.count, root.hasUnfinishedAi, root.lastAiActivity, Date.now())) {
+      root.newConversation()
+    }
     root.mode = "ai"
     root.actionError = ""
     root.attachedFile = fileToAttach || null
@@ -342,6 +357,7 @@ BorderSurface {
       sendJson({ op: "ai.open", agent: root.currentAgent || null })
     }
     var ctx = root.attachedFile ? [root.attachedFile.id] : []
+    root.lastAiActivity = Date.now()
     root.pushAiEntry("user", "", "", "", "", clean)
     root.attachedFile = null
     sendJson({ op: "ai.send", text: clean, context: ctx })
@@ -482,6 +498,7 @@ BorderSurface {
     } else if (ev.ev === "ai.done") {
       root.flushAiDelta()
       root.aiState = "ready"
+      root.lastAiActivity = Date.now()
     }
   }
 
@@ -1005,13 +1022,8 @@ BorderSurface {
       onSendRequested: function(text) { root.sendAiMessage(text) }
       onStopRequested: { root.sendJson({ op: "ai.stop" }) }
       onNewConversationRequested: {
-        root.pendingAiDelta = ""
-        deltaFlushTimer.stop()
-        aiEntriesModel.clear()
-        root.pendingConfirms = []
         root.attachedFile = null
-        root.aiError = ""
-        root.sendJson({ op: "ai.new" })
+        root.newConversation()
       }
       onSwitchAgentRequested: { root.switchAgent() }
       onDetachFileRequested: { root.attachedFile = null }
