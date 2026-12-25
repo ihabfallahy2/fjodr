@@ -32,7 +32,6 @@ fn main() {
             workdir,
             idle_timeout: 120,
             confirm_timeout: 60,
-            fjodr: which("fjodr").unwrap_or_else(|| PathBuf::from("/usr/bin/fjodr")),
         },
         Box::new(move |ev| {
             let _ = tx.send(ev);

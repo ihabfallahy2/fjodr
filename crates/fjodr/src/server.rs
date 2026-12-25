@@ -159,6 +159,10 @@ impl Service {
             if n == 0 || line.last() != Some(&10) {
                 break;
             }
+            if !self.hub.trusted(&peer) {
+                send(&tx, error("untrusted agent peer"))?;
+                break;
+            }
             line.pop();
             let request = serde_json::from_slice::<Request>(&line);
             if let Ok(Request::Query { id, q, limit }) = &request {
@@ -201,7 +205,7 @@ impl Service {
                         },
                     )?;
                     if !subscribed {
-                        self.hub.subscribe(id, tx.clone());
+                        self.hub.subscribe(id, peer.clone(), tx.clone());
                         subscribed = true
                     }
                     if let Some(e) = self.hub.snapshot(&self.cat) {

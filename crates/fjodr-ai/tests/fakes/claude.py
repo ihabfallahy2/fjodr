@@ -80,6 +80,8 @@ def main():
                 continue
             emit(row)
             if row.get("type") == "control_request":
+                if msg["message"]["content"] == "withdraw":
+                    emit({"type":"control_cancel_request","request_id":row["request_id"]})
                 break
             if row.get("type") == "result":
                 break

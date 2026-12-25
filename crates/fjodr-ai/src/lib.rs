@@ -5,6 +5,7 @@ mod codex;
 mod conversation;
 mod policy;
 mod process;
+pub mod secrets;
 mod visible;
 
 use conversation::Handle;
@@ -25,8 +26,6 @@ pub struct Options {
     pub idle_timeout: u64,
     /// Seconds a confirmation waits before it counts as a no.
     pub confirm_timeout: u64,
-    /// Absolute path of the `fjodr` command, which the agent may use to find files.
-    pub fjodr: PathBuf,
 }
 
 /// One conversation at a time. Methods return at once; everything that happens arrives through

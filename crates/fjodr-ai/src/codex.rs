@@ -1,19 +1,76 @@
-use crate::policy::{self, Op};
+use crate::policy::Op;
 use crate::visible::visible;
 use fjodr_proto::StepKind;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-pub fn args() -> Vec<String> {
-    vec![
-        "app-server".into(),
-        "--stdio".into(),
-        "--disable".into(),
-        "hooks".into(),
-        "--disable".into(),
-        "apps".into(),
-    ]
+// Unlike exec, app-server has no --ignore-user-config or --ignore-rules.
+// An empty mcp_servers override merges with configured servers. Mask settings
+// in a private mount namespace while leaving CLI login handling unchanged.
+pub fn command(bin: &Path, home: &Path, cwd: &Path) -> std::io::Result<Command> {
+    let root = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    isolated(bin, &root, cwd)
+}
+
+fn isolated(bin: &Path, root: &Path, cwd: &Path) -> std::io::Result<Command> {
+    let mut cmd = Command::new("/usr/bin/bwrap");
+    cmd.args([
+        "--die-with-parent",
+        "--bind",
+        "/",
+        "/",
+        "--dev-bind",
+        "/dev",
+        "/dev",
+    ])
+    .env("CODEX_HOME", root);
+    let config = root.join("config.toml");
+    if config.try_exists()? {
+        let empty = std::fs::File::open("/dev/null")?;
+        cmd.arg("--ro-bind-data")
+            .arg(empty.as_raw_fd().to_string())
+            .arg(config);
+        // Keep only this empty input open for bwrap across exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(empty.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    for path in [root.join("rules"), root.join("skills")].into_iter().chain(
+        cwd.ancestors()
+            .map(|dir| dir.join(".codex"))
+            .filter(|p| p != root),
+    ) {
+        if path.try_exists()? {
+            cmd.arg("--tmpfs").arg(path);
+        }
+    }
+    cmd.arg("--")
+        .arg(bin)
+        .args(["app-server", "--stdio", "-c", "web_search=disabled"]);
+    for feature in [
+        "hooks",
+        "apps",
+        "plugins",
+        "multi_agent",
+        "multi_agent_v2",
+        "shell_snapshot",
+        "skill_mcp_dependency_install",
+        "remote_plugin",
+    ] {
+        cmd.args(["--disable", feature]);
+    }
+    Ok(cmd)
 }
 
 pub fn initialize(id: u64) -> String {
@@ -40,6 +97,7 @@ pub fn thread_start(id: u64, cwd: &Path, model: Option<&str>, instructions: &str
     let mut params = json!({
         "cwd": cwd,
         "approvalPolicy": "untrusted",
+        "config":{"web_search":"disabled"},
         "approvalsReviewer": "user",
         // workspace-write is required so a confirmed write can succeed; untrusted still asks.
         "sandbox": "workspace-write",
@@ -63,6 +121,7 @@ pub fn thread_resume(
         "threadId": thread_id,
         "cwd": cwd,
         "approvalPolicy": "untrusted",
+        "config":{"web_search":"disabled"},
         "approvalsReviewer": "user",
         "sandbox": "workspace-write",
         "developerInstructions": instructions
@@ -115,162 +174,127 @@ pub fn approval_reply(id: &Value, method: &str, allow: bool) -> String {
 
 #[derive(Default)]
 pub struct FileChanges {
-    pub by_item: HashMap<String, String>,
+    by_item: HashMap<String, Value>,
 }
 
 impl FileChanges {
     pub fn remember(&mut self, msg: &Value) {
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        if method == "item/started" || method == "item/fileChange/patchUpdated" {
-            let item = msg
-                .pointer("/params/item")
-                .or_else(|| msg.get("params"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let id = item
-                .get("id")
-                .or_else(|| msg.pointer("/params/itemId"))
-                .and_then(Value::as_str);
-            let changes = item
-                .get("changes")
-                .or_else(|| msg.pointer("/params/changes"));
-            if let (Some(id), Some(changes)) = (id, changes) {
-                self.by_item.insert(id.to_string(), format_changes(changes));
+        let params = &msg["params"];
+        match msg["method"].as_str() {
+            Some("item/started" | "item/completed") => {
+                let item = &params["item"];
+                if let Some(id) = item["id"].as_str() {
+                    self.by_item.remove(id);
+                    if msg["method"] == "item/started" && item["type"] == "fileChange" {
+                        self.by_item.insert(id.into(), item["changes"].clone());
+                    }
+                }
             }
+            Some("item/fileChange/patchUpdated") => {
+                if let Some(id) = params["itemId"].as_str() {
+                    self.by_item.insert(id.into(), params["changes"].clone());
+                } else {
+                    self.by_item.clear();
+                }
+            }
+            Some("turn/started" | "turn/completed") => self.by_item.clear(),
+            _ => {}
         }
-        if method == "turn/diff/updated"
-            && let Some(diff) = msg.pointer("/params/diff").and_then(Value::as_str)
-        {
-            self.by_item.insert("_turn".into(), diff.to_string());
-        }
+    }
+
+    fn current(&self, id: &str) -> Option<&Value> {
+        self.by_item.get(id)
     }
 }
 
-fn format_changes(changes: &Value) -> String {
-    let mut out = String::new();
-    if let Some(arr) = changes.as_array() {
-        for c in arr {
-            let path = c.get("path").and_then(Value::as_str).unwrap_or("");
-            let diff = c.get("diff").and_then(Value::as_str).unwrap_or("");
-            if !out.is_empty() {
-                out.push('\n');
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    path: PathBuf,
+    kind: ChangeKind,
+    diff: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum ChangeKind {
+    Add {},
+    Delete {},
+    Update {
+        #[serde(alias = "movePath")]
+        move_path: Option<PathBuf>,
+    },
+}
+
+fn patch(changes: &Value) -> Option<Op> {
+    let changes: Vec<Change> = serde_json::from_value(changes.clone()).ok()?;
+    let mut paths = Vec::new();
+    for change in changes {
+        paths.push(change.path);
+        if let ChangeKind::Update { move_path } = change.kind {
+            if change.diff.is_empty() && move_path.is_none() {
+                return None;
             }
-            out.push_str(path);
-            out.push('\n');
-            out.push_str(diff);
+            paths.extend(move_path);
         }
     }
-    out
+    (!paths.is_empty() && paths.iter().all(|p| !p.as_os_str().is_empty()))
+        .then_some(Op::Write(paths))
 }
 
 pub struct ToolAsk {
-    pub rpc_id: Value,
-    pub method: String,
     pub kind: StepKind,
     pub detail: String,
     pub op: Op,
 }
 
 pub fn parse_ask(msg: &Value, cwd: &Path, files: &FileChanges) -> Option<ToolAsk> {
-    let method = msg.get("method")?.as_str()?.to_string();
-    let id = msg.get("id")?.clone();
-    let params = msg.get("params")?;
-    match method.as_str() {
+    let method = msg["method"].as_str()?;
+    msg.get("id").filter(|v| v.is_number() || v.is_string())?;
+    let params = &msg["params"];
+    let item = params["itemId"].as_str().filter(|s| !s.is_empty());
+    let (kind, detail, op) = match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            let command = if let Some(s) = params.get("command").and_then(Value::as_str) {
-                s.to_string()
-            } else if let Some(arr) = params.get("command").and_then(Value::as_array) {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                String::new()
-            };
-            let op = command_op(&command, params, cwd);
-            let kind = match &op {
-                Op::Read(_) => StepKind::Read,
-                Op::List(_) | Op::Search { .. } => StepKind::Search,
+            let kind = match params
+                .pointer("/commandActions/0/type")
+                .and_then(Value::as_str)
+            {
+                Some("read") => StepKind::Read,
+                Some("search" | "listFiles") => StepKind::Search,
                 _ => StepKind::Command,
             };
-            Some(ToolAsk {
-                rpc_id: id,
-                method,
+            let command = &params["command"];
+            let dir = &params["cwd"];
+            let valid = (command.as_str().is_some_and(|s| !s.trim().is_empty())
+                || command
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)))
+                && dir.as_str().is_some_and(|d| Path::new(d).is_absolute())
+                && params["networkApprovalContext"].is_null()
+                && params["additionalPermissions"].is_null();
+            (
                 kind,
-                detail: visible(&command),
-                op,
-            })
+                format!("cwd: {dir}\ncommand: {command}"),
+                if valid { Op::Command } else { Op::Invalid },
+            )
         }
-        "item/fileChange/requestApproval" | "applyPatchApproval" => {
-            let item_id = params
-                .get("itemId")
-                .or_else(|| params.get("callId"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let detail = files
-                .by_item
-                .get(item_id)
-                .cloned()
-                .or_else(|| files.by_item.get("_turn").cloned())
-                .unwrap_or_else(|| "file change".into());
-            let path = detail
-                .lines()
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| cwd.to_path_buf());
-            Some(ToolAsk {
-                rpc_id: id,
-                method,
-                kind: StepKind::Edit,
-                detail: visible(&detail),
-                op: Op::Write { path },
-            })
+        "item/fileChange/requestApproval" if params["grantRoot"].is_null() => {
+            let changes = item
+                .and_then(|id| files.current(id))
+                .unwrap_or(&Value::Null);
+            (
+                StepKind::Edit,
+                format!("cwd: {}\n{changes}", cwd.display()),
+                patch(changes).unwrap_or(Op::Invalid),
+            )
         }
-        "item/permissions/requestApproval" => Some(ToolAsk {
-            rpc_id: id,
-            method,
-            kind: StepKind::Other,
-            detail: visible(&params.to_string()),
-            op: Op::Other,
-        }),
-        _ => None,
-    }
-}
-
-fn command_op(command: &str, params: &Value, cwd: &Path) -> Op {
-    if let Some(actions) = params.get("commandActions").and_then(Value::as_array)
-        && actions.len() == 1
-    {
-        let a = &actions[0];
-        match a.get("type").and_then(Value::as_str) {
-            Some("read") => {
-                let path = a
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|p| policy::resolve(Path::new(p), cwd))
-                    .unwrap_or_else(|| cwd.to_path_buf());
-                return Op::Read(path);
-            }
-            Some("listFiles") => {
-                let path = a
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|p| policy::resolve(Path::new(p), cwd))
-                    .unwrap_or_else(|| cwd.to_path_buf());
-                return Op::List(path);
-            }
-            Some("search") => {
-                let path = a
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|p| policy::resolve(Path::new(p), cwd))
-                    .unwrap_or_else(|| cwd.to_path_buf());
-                return Op::Search { path };
-            }
-            _ => {}
-        }
-    }
-    Op::Command(command.to_string())
+        _ => (StepKind::Other, String::new(), Op::Invalid),
+    };
+    Some(ToolAsk {
+        kind,
+        detail: visible(&detail),
+        op,
+    })
 }
 
 pub fn text_delta(msg: &Value) -> Option<String> {
@@ -326,4 +350,91 @@ pub fn classify_error(text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+#[test]
+fn command_actions_never_grant_permission() {
+    for (action, command) in [
+        ("read", "cat sample | tee x"),
+        ("listFiles", "find sample -fprint x"),
+        ("search", "rg A sample | tee x"),
+    ] {
+        let msg = json!({"id":1,"method":"item/commandExecution/requestApproval","params":{"itemId":"1","cwd":"/","command":command,"commandActions":[{"type":action,"path":"sample"}]}});
+        let ask = parse_ask(&msg, Path::new("/"), &FileChanges::default()).unwrap();
+        assert!(matches!(ask.op, Op::Command));
+        assert!(ask.detail.contains(command));
+    }
+}
+
+#[test]
+fn complete_patch_required_and_all_targets_checked() {
+    use crate::policy::{Ctx, Verdict, judge};
+    let ctx = Ctx {
+        home: "/".into(),
+        workdir: "/".into(),
+        attached: vec![],
+    };
+    let mut files = FileChanges::default();
+    let msg = json!({"id":1,"method":"item/fileChange/requestApproval","params":{"itemId":"x"}});
+    let parse = |files: &FileChanges| parse_ask(&msg, &ctx.workdir, files).unwrap();
+    assert!(matches!(parse(&files).op, Op::Invalid));
+    for malformed in [
+        json!([]),
+        json!([{"path":"file","kind":{"type":"delete"}}]),
+        json!([{"path":"file","diff":"fake","kind":{"type":"unknown"}}]),
+    ] {
+        files.by_item.insert("x".into(), malformed);
+        assert!(matches!(parse(&files).op, Op::Invalid));
+    }
+    for (second, dest, expected) in [
+        ("b", "c", Verdict::Confirm),
+        (".ENV", "c", Verdict::Deny),
+        ("b", "fake.KEY", Verdict::Deny),
+    ] {
+        files.by_item.insert("x".into(),json!([{"path":"a","kind":{"type":"add"},"diff":"fake"},{"path":second,"kind":{"type":"update","move_path":dest},"diff":"new"}]));
+        let ask = parse(&files);
+        assert_eq!(judge(&ask.op, &ctx), expected);
+        for text in ["add", "update", "fake", "new", "move_path", dest, second] {
+            assert!(ask.detail.contains(text));
+        }
+    }
+}
+
+#[test]
+fn cli_ignores_user_and_project_tools() {
+    use std::{
+        fs,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("fjodr-isolation-{}-{id}", std::process::id()));
+    let root = base.join("settings");
+    let cwd = base.join("work");
+    fs::create_dir(&base).unwrap();
+    fs::create_dir_all(root.join("rules")).unwrap();
+    fs::create_dir_all(cwd.join(".codex")).unwrap();
+    for path in [
+        root.join("config.toml"),
+        root.join("rules/decoy.rules"),
+        cwd.join(".codex/config.toml"),
+        cwd.join("sample"),
+    ] {
+        fs::write(path, "decoy").unwrap();
+    }
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/codex-isolated");
+    let mut cmd = isolated(&bin, &root, &cwd).unwrap();
+    let args: Vec<_> = cmd.get_args().collect();
+    for feature in ["apps", "plugins", "hooks", "multi_agent"] {
+        assert!(args.windows(2).any(|p| p == ["--disable", feature]));
+    }
+    assert!(args.iter().any(|a| *a == "web_search=disabled"));
+    let out = cmd.current_dir(&cwd).output().unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("config.toml")).unwrap(),
+        "decoy"
+    );
+    fs::remove_dir_all(&base).unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"decoy");
 }

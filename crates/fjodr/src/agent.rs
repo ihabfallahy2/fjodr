@@ -57,7 +57,6 @@ pub fn options(home: &Path, c: &Config) -> fjodr_ai::Options {
         workdir: home.join(".local/state/fjodr/agent"),
         idle_timeout: 900,
         confirm_timeout: 120,
-        fjodr: env::current_exe().unwrap_or_default(),
     }
 }
 fn process(pid: u32) -> Option<(u32, u64)> {
@@ -68,12 +67,47 @@ fn process(pid: u32) -> Option<(u32, u64)> {
         .split_ascii_whitespace();
     Some((parts.nth(1)?.parse().ok()?, parts.nth(17)?.parse().ok()?))
 }
+fn cgroup(pid: u32) -> Option<PathBuf> {
+    let data = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    data.lines().find_map(|line| {
+        line.strip_prefix("0::/")
+            .map(|group| Path::new("/").join(group))
+    })
+}
+
+fn in_service(unit: &Path, peer: &Path) -> bool {
+    unit.extension().is_some_and(|ext| ext == "service") && peer.starts_with(unit)
+}
+
+#[derive(Clone)]
 pub struct Peer(u32, Option<u64>);
 impl Peer {
     pub fn new(pid: u32) -> Self {
         Self(pid, process(pid).map(|p| p.1))
     }
+    fn bar(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if env::var("FJODR_TEST_BAR_PID")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            == Some(self.0)
+        {
+            return true;
+        }
+        fs::read_link(format!("/proc/{}/exe", self.0)).is_ok_and(|p| {
+            matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("quickshell" | "qs")
+            )
+        })
+    }
     fn trusted(&self, agent: Option<u32>) -> bool {
+        let (Some(unit), Some(peer)) = (cgroup(std::process::id()), cgroup(self.0)) else {
+            return false;
+        };
+        if in_service(&unit, &peer) {
+            return false;
+        }
         let mut pid = self.0;
         for _ in 0..256 {
             if pid == 0 || Some(pid) == agent {
@@ -100,10 +134,6 @@ trait Backend: Send + Sync {
 }
 impl Backend for fjodr_ai::Conversation {
     fn pid(&self) -> Option<u32> {
-        #[cfg(debug_assertions)]
-        if let Ok(value) = env::var("FJODR_TEST_AGENT_PID") {
-            return value.parse().ok();
-        }
         self.pid()
     }
     fn snapshot(&self) -> Option<Event> {
@@ -125,14 +155,27 @@ type Runtime = (Config, Arc<dyn Backend>);
 #[derive(Default)]
 pub struct Hub {
     runtime: Mutex<Option<Runtime>>,
-    clients: Mutex<Vec<(u64, Sender)>>,
+    clients: Mutex<Vec<(u64, Peer, Sender)>>,
 }
 impl Hub {
-    pub fn subscribe(&self, id: u64, tx: Sender) {
-        self.clients.lock().unwrap().push((id, tx))
+    pub fn trusted(&self, peer: &Peer) -> bool {
+        #[cfg(debug_assertions)]
+        if let Ok(value) = env::var("FJODR_TEST_AGENT_PID") {
+            return peer.trusted(value.parse().ok());
+        }
+        let pid = self
+            .runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, b)| b.pid());
+        peer.trusted(pid)
+    }
+    pub fn subscribe(&self, id: u64, peer: Peer, tx: Sender) {
+        self.clients.lock().unwrap().push((id, peer, tx))
     }
     pub fn remove(&self, id: u64) {
-        self.clients.lock().unwrap().retain(|(i, _)| *i != id)
+        self.clients.lock().unwrap().retain(|(i, _, _)| *i != id)
     }
     fn backend(self: &Arc<Self>, cat: &Catalog) -> Arc<dyn Backend> {
         let mut current = self.runtime.lock().unwrap();
@@ -165,7 +208,7 @@ impl Hub {
                 h.clients
                     .lock()
                     .unwrap()
-                    .retain(|(_, tx)| tx.try_send(bytes.clone()).is_ok());
+                    .retain(|(_, peer, tx)| h.trusted(peer) && tx.try_send(bytes.clone()).is_ok());
             }
         });
         *current = Some((config, backend.clone()));
@@ -182,8 +225,7 @@ impl Hub {
         r: Request,
     ) -> Result<(), String> {
         let b = self.backend(cat);
-        if matches!(r, Request::AiDecide { .. } | Request::AiSend { .. }) && !peer.trusted(b.pid())
-        {
+        if matches!(r, Request::AiDecide { .. } | Request::AiSend { .. }) && !peer.bar() {
             return Err("untrusted agent peer".into());
         }
         let paths = if let Request::AiSend { context, .. } = &r {
@@ -224,6 +266,17 @@ mod tests {
             self.0.lock().unwrap().push(r);
             Ok(())
         }
+    }
+    #[test]
+    fn reparenting_does_not_escape_service() {
+        let unit = Path::new("/user.slice/fjodr.service");
+        assert!(in_service(unit, unit));
+        assert!(in_service(unit, &unit.join("child")));
+        assert!(!in_service(
+            unit,
+            Path::new("/user.slice/fjodr.service-other")
+        ));
+        assert!(!in_service(Path::new("/user.slice"), unit));
     }
     #[test]
     fn deny_long_confirmation() {

@@ -1,15 +1,21 @@
-use crate::policy::{self, Op};
+use crate::policy::Op;
 use crate::visible::visible;
 use fjodr_proto::StepKind;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub fn args(
-    model: Option<&str>,
-    resume: Option<&str>,
-    home: &Path,
-    instructions: &str,
-) -> Vec<String> {
+const TOOLS: &[&str] = &[
+    "Read",
+    "Edit",
+    "Write",
+    "Bash",
+    "Grep",
+    "Glob",
+    "WebSearch",
+    "WebFetch",
+];
+
+pub fn args(model: Option<&str>, resume: Option<&str>, instructions: &str) -> Vec<String> {
     let mut args = vec![
         "-p".into(),
         "--verbose".into(),
@@ -23,10 +29,16 @@ pub fn args(
         "--setting-sources".into(),
         "".into(),
         "--strict-mcp-config".into(),
+        "--safe-mode".into(),
+        "--disable-slash-commands".into(),
+        "--tools".into(),
+        TOOLS.join(","),
+        "--disallowedTools".into(),
+        "ToolSearch,Skill,Agent,Task".into(),
         "--permission-mode".into(),
         "default".into(),
         "--settings".into(),
-        settings_json(home),
+        json!({"permissions":{"ask":TOOLS}}).to_string(),
         "--append-system-prompt".into(),
         instructions.into(),
     ];
@@ -39,39 +51,6 @@ pub fn args(
         args.push(id.into());
     }
     args
-}
-
-fn settings_json(home: &Path) -> String {
-    let deny = secret_deny_rules(home);
-    json!({
-        "permissions": {
-            "ask": [
-                "Bash", "Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit",
-                "WebFetch", "WebSearch", "Task", "Skill", "Agent"
-            ],
-            "deny": deny
-        }
-    })
-    .to_string()
-}
-
-fn secret_deny_rules(home: &Path) -> Vec<String> {
-    let h = home.display();
-    vec![
-        format!("Read({h}/.ssh/**)"),
-        format!("Read({h}/.gnupg/**)"),
-        format!("Read({h}/.aws/**)"),
-        format!("Read({h}/.local/share/keyrings/**)"),
-        format!("Read({h}/.password-store/**)"),
-        format!("Read({h}/.claude/**)"),
-        format!("Read({h}/.codex/**)"),
-        format!("Read({h}/.claude.json)"),
-        "Read(**/.env)".into(),
-        "Read(**/.env.*)".into(),
-        "Read(/etc/shadow)".into(),
-        "Read(/etc/gshadow)".into(),
-        "Read(/etc/ssl/private/**)".into(),
-    ]
 }
 
 pub fn user_message(text: &str) -> String {
@@ -110,7 +89,6 @@ pub fn interrupt(request_id: &str) -> String {
 }
 
 pub struct ToolAsk {
-    pub request_id: String,
     pub kind: StepKind,
     pub detail: String,
     pub op: Op,
@@ -120,7 +98,7 @@ pub fn parse_ask(msg: &Value, cwd: &Path) -> Option<ToolAsk> {
     if msg.get("type")?.as_str()? != "control_request" {
         return None;
     }
-    let request_id = msg.get("request_id")?.as_str()?.to_string();
+    msg.get("request_id")?.as_str().filter(|s| !s.is_empty())?;
     let req = msg.get("request")?;
     if req.get("subtype")?.as_str()? != "can_use_tool" {
         return None;
@@ -129,7 +107,6 @@ pub fn parse_ask(msg: &Value, cwd: &Path) -> Option<ToolAsk> {
     let input = req.get("input").cloned().unwrap_or(Value::Null);
     let (kind, detail, op) = classify(&tool, &input, cwd);
     Some(ToolAsk {
-        request_id,
         kind,
         detail: visible(&detail),
         op,
@@ -137,74 +114,56 @@ pub fn parse_ask(msg: &Value, cwd: &Path) -> Option<ToolAsk> {
 }
 
 fn classify(tool: &str, input: &Value, cwd: &Path) -> (StepKind, String, Op) {
-    match tool {
-        "WebSearch" => {
-            let q = input.get("query").and_then(Value::as_str).unwrap_or("");
-            (StepKind::Web, q.to_string(), Op::WebSearch)
+    let field = |k: &str| input.get(k).and_then(Value::as_str);
+    let path = |k: &str| field(k).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let (kind, op) = match tool {
+        "Bash" if field("command").is_some_and(|s| !s.trim().is_empty()) => {
+            (StepKind::Command, Op::Command)
         }
-        "WebFetch" => {
-            let url = input.get("url").and_then(Value::as_str).unwrap_or("");
-            (StepKind::Web, url.to_string(), Op::Fetch)
+        "Read"
+            if input.as_object().is_some_and(|obj| {
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "file_path" | "limit" | "offset" | "pages"))
+            }) =>
+        {
+            (
+                StepKind::Read,
+                path("file_path").map_or(Op::Invalid, Op::Read),
+            )
         }
-        "Read" => {
-            let path = path_field(input, cwd);
-            (StepKind::Read, path.display().to_string(), Op::Read(path))
-        }
-        "Glob" | "Grep" => {
-            let path = input
-                .get("path")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| cwd.to_path_buf());
-            let detail = format!(
-                "{} {}",
-                path.display(),
-                input
-                    .get("pattern")
-                    .or_else(|| input.get("glob"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            );
-            (StepKind::Search, detail, Op::Search { path })
-        }
-        "Bash" => {
-            let command = input
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            (StepKind::Command, command.clone(), Op::Command(command))
-        }
-        "Write" | "Edit" | "NotebookEdit" => {
-            let path = path_field(input, cwd);
-            let body = input
-                .get("content")
-                .or_else(|| input.get("new_string"))
-                .or_else(|| input.get("new_source"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let old = input
-                .get("old_string")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let detail = if old.is_empty() {
-                format!("{}\n{}", path.display(), body)
+        "Glob" | "Grep" | "LS" if tool == "LS" || field("pattern").is_some() => {
+            let root = if input.get("path").is_none() {
+                Some(cwd.to_owned())
             } else {
-                format!("{}\n-{}\n+{}", path.display(), old, body)
+                path("path")
             };
-            (StepKind::Edit, detail, Op::Write { path })
+            (StepKind::Search, root.map_or(Op::Invalid, Op::Search))
         }
-        _ => (StepKind::Other, format!("{tool} {input}"), Op::Other),
-    }
-}
-
-fn path_field(input: &Value, cwd: &Path) -> PathBuf {
-    let raw = input
-        .get("file_path")
-        .or_else(|| input.get("path"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    policy::resolve(Path::new(raw), cwd)
+        "WebSearch" if field("query").is_some() => (StepKind::Web, Op::Other),
+        "WebFetch" if field("url").is_some() && field("prompt").is_some() => {
+            (StepKind::Web, Op::Other)
+        }
+        "Write" if field("content").is_some() => (
+            StepKind::Edit,
+            path("file_path").map_or(Op::Invalid, |p| Op::Write(vec![p])),
+        ),
+        "Edit"
+            if field("old_string").is_some()
+                && field("new_string").is_some()
+                && input.get("replace_all").is_none_or(Value::is_boolean) =>
+        {
+            (
+                StepKind::Edit,
+                path("file_path").map_or(Op::Invalid, |p| Op::Write(vec![p])),
+            )
+        }
+        "NotebookEdit" if field("new_source").is_some() => (
+            StepKind::Edit,
+            path("notebook_path").map_or(Op::Invalid, |p| Op::Write(vec![p])),
+        ),
+        _ => (StepKind::Other, Op::Invalid),
+    };
+    (kind, format!("{tool} {input}"), op)
 }
 
 pub fn text_delta(msg: &Value) -> Option<String> {
@@ -259,4 +218,82 @@ pub fn classify_error(text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_structured_reads_can_be_automatic() {
+        let cwd = Path::new("/");
+        for command in [
+            "find . -delete",
+            "find . -fprint x",
+            "rg --files ..",
+            "rg -e A ../outside",
+            "cat sample",
+        ] {
+            assert!(matches!(
+                classify("Bash", &json!({"command":command}), cwd).2,
+                Op::Command
+            ));
+        }
+        for tool in ["Grep", "Glob", "LS"] {
+            assert!(matches!(
+                classify(tool, &json!({"pattern":"fake"}), cwd).2,
+                Op::Search(_)
+            ));
+        }
+        assert!(matches!(
+            classify("Read", &json!({"file_path":"sample"}), cwd).2,
+            Op::Read(_)
+        ));
+        for input in [json!({}), json!({"file_path":"a","path":"b"})] {
+            assert!(matches!(classify("Read", &input, cwd).2, Op::Invalid));
+        }
+    }
+
+    #[test]
+    fn edit_details_are_complete() {
+        let cwd = Path::new("/");
+        let (_, detail, op) = classify(
+            "NotebookEdit",
+            &json!({"notebook_path":"fake.ipynb","new_source":"example","cell_id":"42"}),
+            cwd,
+        );
+        assert!(matches!(op,Op::Write(paths) if paths==[PathBuf::from("fake.ipynb")]));
+        assert!(detail.contains("cell_id") && detail.contains("example"));
+        let (_, detail, _) = classify(
+            "Edit",
+            &json!({"file_path":"a","old_string":"fake","new_string":"example","replace_all":true}),
+            cwd,
+        );
+        assert!(detail.contains("\"replace_all\":true"));
+    }
+}
+
+#[test]
+fn only_prompted_tools_are_available() {
+    let args = args(None, None, "fake");
+    let arg = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
+    let settings: Value = serde_json::from_str(arg("--settings")).unwrap();
+    assert_eq!(
+        settings["permissions"]["ask"],
+        json!(arg("--tools").split(',').collect::<Vec<_>>())
+    );
+    assert_eq!(
+        arg("--tools"),
+        "Read,Edit,Write,Bash,Grep,Glob,WebSearch,WebFetch"
+    );
+    for flag in [
+        "--strict-mcp-config",
+        "--safe-mode",
+        "--disable-slash-commands",
+    ] {
+        assert!(args.contains(&flag.to_owned()));
+    }
+    assert!(matches!(
+        classify("ToolSearch", &json!({}), Path::new("/")).2,
+        Op::Invalid
+    ));
 }

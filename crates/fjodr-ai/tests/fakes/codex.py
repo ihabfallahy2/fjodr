@@ -74,6 +74,13 @@ def main():
                         },
                     }
                 )
+                prompt = msg["params"]["input"][0]["text"]
+                if prompt == "change":
+                    item["changes"][0]["diff"] = "different"
+                    emit({"method":"item/fileChange/patchUpdated",
+                          "params":{"itemId":item["id"], "changes":item["changes"]}})
+                elif prompt == "withdraw":
+                    emit({"method":"serverRequest/resolved", "params":{"requestId":0}})
             else:
                 for row in rows[3:]:
                     if row.get("method") == "item/commandExecution/requestApproval":

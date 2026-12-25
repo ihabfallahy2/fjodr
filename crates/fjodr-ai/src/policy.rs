@@ -1,6 +1,31 @@
-//! What the agent may do without asking. One function, no I/O beyond path metadata.
+use crate::secrets::{secret_file, secret_place};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
-use std::path::{Component, Path, PathBuf};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Attachment {
+    pub fn pin(path: &Path, home: &Path) -> Option<Self> {
+        let real = resolve(path, home, false)?;
+        if real != path || real.to_str().is_none() {
+            return None;
+        }
+        let m = real.symlink_metadata().ok()?;
+        m.is_file().then_some(Self {
+            path: real,
+            dev: m.dev(),
+            ino: m.ino(),
+        })
+    }
+    pub fn valid(&self, home: &Path) -> bool {
+        Self::pin(&self.path, home).as_ref() == Some(self)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -13,43 +38,84 @@ pub enum Verdict {
 pub struct Ctx {
     pub home: PathBuf,
     pub workdir: PathBuf,
-    pub attached: Vec<PathBuf>,
+    pub attached: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Op {
-    WebSearch,
-    Fetch,
     Read(PathBuf),
-    List(PathBuf),
-    Search { path: PathBuf },
-    Command(String),
-    Write { path: PathBuf },
+    Search(PathBuf),
+    Command,
+    Write(Vec<PathBuf>),
     Other,
+    Invalid,
+}
+
+fn resolve(path: &Path, home: &Path, write: bool) -> Option<PathBuf> {
+    let secret = |p: &Path| secret_file(p) || secret_place(p, home);
+    if !path.is_absolute() || secret(path) {
+        return None;
+    }
+    // The kernel must follow symlinks before interpreting any subsequent "..".
+    let real = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_)
+            if write
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            path.parent()?.canonicalize().ok()?.join(path.file_name()?)
+        }
+        Err(_) => return None,
+    };
+    (!secret(&real)).then_some(real)
 }
 
 pub fn judge(op: &Op, ctx: &Ctx) -> Verdict {
+    use Verdict::*;
+    let target = |p: &Path, write| resolve(&ctx.workdir.join(p), &ctx.home, write);
     match op {
-        Op::WebSearch => Verdict::Allow,
-        Op::Fetch | Op::Other => Verdict::Confirm,
-        Op::Write { path } => {
-            if is_secret_path(path, &ctx.home) {
-                Verdict::Deny
+        Op::Invalid => Deny,
+        Op::Command | Op::Other => Confirm,
+        Op::Write(paths)
+            if !paths.is_empty() && paths.iter().all(|p| target(p, true).is_some()) =>
+        {
+            Confirm
+        }
+        Op::Search(p) if target(p, false).is_some() => Confirm,
+        Op::Write(_) | Op::Search(_) => Deny,
+        Op::Read(p) => {
+            let Some(real) = target(p, false) else {
+                return Deny;
+            };
+            if !real.is_file() {
+                return Deny;
+            }
+            if let Some(a) = ctx
+                .attached
+                .iter()
+                .find(|a| a.path == ctx.workdir.join(p) || a.path == real)
+            {
+                return if a.valid(&ctx.home) { Allow } else { Deny };
+            }
+            if [
+                PathBuf::from("/usr/share"),
+                PathBuf::from("/etc"),
+                ctx.home.join(".config/hypr"),
+                ctx.home.join(".config/omarchy"),
+                ctx.home.join(".agents/skills"),
+                ctx.workdir.clone(),
+            ]
+            .iter()
+            .any(|dir| dir.canonicalize().is_ok_and(|base| real.starts_with(base)))
+            {
+                Allow
             } else {
-                Verdict::Confirm
+                Confirm
             }
         }
-        Op::Read(path) | Op::List(path) | Op::Search { path } => judge_path(path, ctx),
-        Op::Command(command) => judge_command(command, ctx),
     }
-}
-
-pub fn is_secret_path(path: &Path, home: &Path) -> bool {
-    let resolved = resolve(path, Path::new("/"));
-    if secret_resolved(&resolved, home) {
-        return true;
-    }
-    secret_resolved(path, home)
 }
 
 pub fn danger(command_or_detail: &str) -> bool {
@@ -63,236 +129,6 @@ pub fn danger(command_or_detail: &str) -> bool {
         || lower.contains("/dev/sd")
         || lower.contains("/dev/nvme")
         || lower.contains("/dev/disk")
-}
-
-fn judge_path(path: &Path, ctx: &Ctx) -> Verdict {
-    let resolved = resolve(path, &ctx.workdir);
-    if is_secret_path(&resolved, &ctx.home) {
-        return Verdict::Deny;
-    }
-    if allowed_read(&resolved, ctx) {
-        Verdict::Allow
-    } else {
-        Verdict::Confirm
-    }
-}
-
-fn judge_command(command: &str, ctx: &Ctx) -> Verdict {
-    if command_touches_secret(command, ctx) {
-        return Verdict::Deny;
-    }
-    if has_shell_meta(command) {
-        return Verdict::Confirm;
-    }
-    let words: Vec<&str> = command.split_whitespace().collect();
-    if words.is_empty() {
-        return Verdict::Confirm;
-    }
-    let bin = Path::new(words[0])
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(words[0]);
-    match bin {
-        "cat" | "head" | "tail" | "nl" | "wc" | "stat" | "file" | "readlink" => {
-            paths_from_args(&words[1..], ctx, OpKind::Read)
-        }
-        "ls" | "dir" => paths_from_args(&words[1..], ctx, OpKind::List),
-        "rg" | "grep" | "find" => paths_from_args(&words[1..], ctx, OpKind::Search),
-        _ => Verdict::Confirm,
-    }
-}
-
-enum OpKind {
-    Read,
-    List,
-    Search,
-}
-
-fn paths_from_args(args: &[&str], ctx: &Ctx, kind: OpKind) -> Verdict {
-    let mut paths = Vec::new();
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if arg.starts_with('-') {
-            if matches!(*arg, "-e" | "-f" | "-g" | "--glob" | "-name" | "-path") {
-                skip_next = true;
-            }
-            continue;
-        }
-        paths.push(*arg);
-    }
-    if paths.is_empty() {
-        return judge_path(&ctx.workdir, ctx);
-    }
-    // Search tools take the pattern first, then optional paths.
-    let start = match kind {
-        OpKind::Search if paths.len() > 1 => 1,
-        OpKind::Search => {
-            return judge_path(&ctx.workdir, ctx);
-        }
-        _ => 0,
-    };
-    let mut worst = Verdict::Allow;
-    for p in &paths[start..] {
-        let v = judge_path(Path::new(p), ctx);
-        worst = stricter(worst, v);
-    }
-    worst
-}
-
-fn stricter(a: Verdict, b: Verdict) -> Verdict {
-    match (a, b) {
-        (Verdict::Deny, _) | (_, Verdict::Deny) => Verdict::Deny,
-        (Verdict::Confirm, _) | (_, Verdict::Confirm) => Verdict::Confirm,
-        _ => Verdict::Allow,
-    }
-}
-
-fn allowed_read(path: &Path, ctx: &Ctx) -> bool {
-    if ctx
-        .attached
-        .iter()
-        .any(|a| resolve(a, &ctx.workdir) == path)
-    {
-        return true;
-    }
-    let allowed_dirs = [
-        PathBuf::from("/usr/share"),
-        PathBuf::from("/etc"),
-        ctx.home.join(".config/hypr"),
-        ctx.home.join(".config/omarchy"),
-        ctx.home.join(".agents/skills"),
-        PathBuf::from("/usr/share/omarchy/default/agents/skills"),
-        ctx.workdir.clone(),
-    ];
-    allowed_dirs.iter().any(|dir| is_within(path, dir))
-}
-
-fn is_within(path: &Path, dir: &Path) -> bool {
-    let dir = resolve(dir, Path::new("/"));
-    path == dir || path.starts_with(&dir)
-}
-
-fn command_touches_secret(command: &str, ctx: &Ctx) -> bool {
-    let expanded = command.replace('~', &ctx.home.to_string_lossy());
-    for token in expanded.split(|c: char| c.is_whitespace() || "\"'`".contains(c)) {
-        if token.is_empty() {
-            continue;
-        }
-        if (token.contains('/') || token.starts_with('.'))
-            && is_secret_path(Path::new(token), &ctx.home)
-        {
-            return true;
-        }
-        if token == ".env" || token.starts_with(".env.") || token.ends_with("/.env") {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_shell_meta(command: &str) -> bool {
-    command.chars().any(|c| {
-        matches!(
-            c,
-            '|' | '&' | ';' | '$' | '`' | '<' | '>' | '(' | ')' | '\n' | '*' | '?' | '[' | ']'
-        )
-    })
-}
-
-fn secret_resolved(path: &Path, home: &Path) -> bool {
-    let home = resolve(home, Path::new("/"));
-    let secret_dirs = [
-        home.join(".ssh"),
-        home.join(".gnupg"),
-        home.join(".aws"),
-        home.join(".local/share/keyrings"),
-        home.join(".password-store"),
-        home.join(".mozilla"),
-        home.join(".config/google-chrome"),
-        home.join(".config/chromium"),
-        home.join(".config/BraveSoftware"),
-        home.join(".config/microsoft-edge"),
-        home.join(".config/vivaldi"),
-        home.join(".claude"),
-        home.join(".codex"),
-    ];
-    if secret_dirs.iter().any(|d| is_within(path, d)) {
-        // Skill folders under agent homes stay readable only if they are Omarchy skills
-        // linked from ~/.agents/skills; the agent homes themselves hold credentials.
-        return true;
-    }
-    if path == home.join(".claude.json") {
-        return true;
-    }
-    if (is_within(path, Path::new("/etc/ssl/private")) || is_within(path, Path::new("/etc/ssh")))
-        && (path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.contains("key") || n == "shadow" || n == "gshadow")
-            || is_within(path, Path::new("/etc/ssl/private")))
-    {
-        return true;
-    }
-    if path == Path::new("/etc/shadow") || path == Path::new("/etc/gshadow") {
-        return true;
-    }
-    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-        if name == ".env" || name.starts_with(".env.") {
-            return true;
-        }
-        const NAMES: &[&str] = &[
-            "credentials",
-            "credentials.json",
-            "auth.json",
-            "id_rsa",
-            "id_ed25519",
-            "id_ecdsa",
-            ".netrc",
-        ];
-        if NAMES.contains(&name) {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn resolve(path: &Path, cwd: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    let normalized = normalize(&joined);
-    if let Ok(real) = normalized.canonicalize() {
-        return real;
-    }
-    if let Some(parent) = normalized.parent()
-        && let Ok(real_parent) = parent.canonicalize()
-        && let Some(name) = normalized.file_name()
-    {
-        return real_parent.join(name);
-    }
-    normalized
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -341,55 +177,46 @@ mod table {
         let mut ctx = tmp.ctx();
         let work = ctx.workdir.clone();
         let home = ctx.home.clone();
-        let cases: Vec<(Op, Verdict)> = vec![
-            (Op::WebSearch, Verdict::Allow),
-            (Op::Fetch, Verdict::Confirm),
-            (Op::Read(work.join("note.txt")), Verdict::Allow),
-            (
-                Op::Read(PathBuf::from("/usr/share/omarchy")),
-                Verdict::Allow,
-            ),
-            (
-                Op::Read(home.join(".config/hypr/hyprland.conf")),
-                Verdict::Allow,
-            ),
-            (Op::Read(home.join(".ssh/id_fake")), Verdict::Deny),
-            (Op::Read(work.join(".env")), Verdict::Deny),
-            (Op::Read(work.join("link-secret")), Verdict::Deny),
-            (Op::Read(work.join("../outside.txt")), Verdict::Confirm),
-            (Op::List(work.clone()), Verdict::Allow),
-            (Op::Search { path: work.clone() }, Verdict::Allow),
-            (
-                Op::Write {
-                    path: work.join("x"),
-                },
-                Verdict::Confirm,
-            ),
-            (Op::Command("cat note.txt".into()), Verdict::Allow),
-            (Op::Command("ls".into()), Verdict::Allow),
-            (Op::Command("cat ../outside.txt".into()), Verdict::Confirm),
-            (Op::Command("cat ~/.ssh/id_fake".into()), Verdict::Deny),
-            (
-                Op::Command("/usr/bin/fjodr find notes".into()),
-                Verdict::Confirm,
-            ),
-            (Op::Command("cat note.txt | wc".into()), Verdict::Confirm),
-            (Op::Command("echo hi".into()), Verdict::Confirm),
-            (Op::Other, Verdict::Confirm),
-        ];
-        for (op, want) in cases {
-            assert_eq!(judge(&op, &ctx), want, "{op:?}");
+
+        symlink(home.join(".config"), work.join("link")).unwrap();
+        fs::write(home.join("outside"), "fake").unwrap();
+        symlink(home.join("missing"), work.join("dangling")).unwrap();
+        for name in [
+            ".ENV",
+            "FAKE.PEM",
+            "Token.JSON",
+            "private.KEY",
+            ".KUBE/config",
+        ] {
+            let path = work.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "fake").unwrap();
+            assert_eq!(judge(&Op::Read(path.clone()), &ctx), Verdict::Deny);
+            assert_eq!(judge(&Op::Write(vec![path]), &ctx), Verdict::Deny);
         }
-        ctx.attached.push(tmp.0.join("outside.txt"));
+        for (name, want) in [
+            ("note.txt", Verdict::Allow),
+            ("link/../outside", Verdict::Confirm),
+            ("link/../.ssh/id_fake", Verdict::Deny),
+            ("link-secret", Verdict::Deny),
+            (".", Verdict::Deny),
+            ("missing", Verdict::Deny),
+        ] {
+            assert_eq!(judge(&Op::Read(name.into()), &ctx), want);
+        }
+        for name in ["missing/new", "dangling", "link/../.ssh/new"] {
+            assert_eq!(judge(&Op::Write(vec![name.into()]), &ctx), Verdict::Deny);
+        }
         assert_eq!(
-            judge(&Op::Read(tmp.0.join("outside.txt")), &ctx),
-            Verdict::Allow
+            judge(&Op::Write(vec!["new".into()]), &ctx),
+            Verdict::Confirm
         );
-        ctx.attached.push(home.join(".ssh/id_fake"));
-        assert_eq!(
-            judge(&Op::Read(home.join(".ssh/id_fake")), &ctx),
-            Verdict::Deny
-        );
+        let outside = tmp.0.join("outside.txt");
+        ctx.attached.push(Attachment::pin(&outside, &home).unwrap());
+        assert_eq!(judge(&Op::Read(outside.clone()), &ctx), Verdict::Allow);
+        fs::rename(&outside, home.join("old")).unwrap();
+        fs::write(&outside, "replacement").unwrap();
+        assert_eq!(judge(&Op::Read(outside), &ctx), Verdict::Deny);
     }
 
     #[test]
