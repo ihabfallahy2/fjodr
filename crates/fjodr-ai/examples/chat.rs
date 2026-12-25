@@ -27,11 +27,13 @@ fn main() {
     let conv = Conversation::new(
         Options {
             agents,
-            claude_model: None,
-            codex_model: None,
+            claude: fjodr_ai::ModelSet::claude_defaults(),
+            codex: fjodr_ai::ModelSet::codex_defaults(),
             workdir,
             idle_timeout: 120,
             confirm_timeout: 60,
+            project_folder: None,
+            t3: None,
         },
         Box::new(move |ev| {
             let _ = tx.send(ev);

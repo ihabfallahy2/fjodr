@@ -139,16 +139,24 @@ pub fn thread_resume(
     json!({"id": id, "method": "thread/resume", "params": params}).to_string()
 }
 
-pub fn turn_start(id: u64, thread_id: &str, text: &str) -> String {
-    json!({
-        "id": id,
-        "method": "turn/start",
-        "params": {
-            "threadId": thread_id,
-            "input": [{"type": "text", "text": text, "text_elements": []}]
-        }
-    })
-    .to_string()
+pub fn turn_start(
+    id: u64,
+    thread_id: &str,
+    text: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> String {
+    let mut params = json!({
+        "threadId": thread_id,
+        "input": [{"type": "text", "text": text, "text_elements": []}]
+    });
+    if let Some(model) = model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = effort {
+        params["effort"] = json!(effort);
+    }
+    json!({"id": id, "method": "turn/start", "params": params}).to_string()
 }
 
 pub fn turn_interrupt(id: u64, thread_id: &str, turn_id: &str) -> String {
@@ -350,6 +358,51 @@ pub fn turn_done(msg: &Value) -> Option<Result<(), String>> {
         return Some(Err(classify_error(err)));
     }
     Some(Ok(()))
+}
+
+pub fn error_info(msg: &Value) -> Option<String> {
+    msg.pointer("/params/turn/error/codexErrorInfo")
+        .or_else(|| msg.pointer("/error/codexErrorInfo"))
+        .or_else(|| msg.pointer("/params/error/codexErrorInfo"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.get("type").and_then(Value::as_str).map(str::to_string))
+        })
+}
+
+pub fn is_usage_limit(info: &str) -> bool {
+    matches!(info, "usageLimitExceeded" | "rateLimitExceeded")
+}
+
+pub fn is_missing_model(info: &str) -> bool {
+    info == "modelNotFound"
+}
+
+pub fn reset_hint(msg: &Value) -> Option<String> {
+    msg.pointer("/params/turn/error/resetsAt")
+        .or_else(|| msg.pointer("/error/resetsAt"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+}
+
+pub fn rpc_error(msg: &Value) -> Option<(u64, String, Option<String>)> {
+    let id = msg.get("id")?.as_u64()?;
+    let err = msg.get("error")?;
+    let text = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Codex failed")
+        .to_string();
+    let info = err
+        .get("codexErrorInfo")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some((id, text, info))
 }
 
 pub fn classify_error(text: &str) -> String {
