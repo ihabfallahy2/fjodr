@@ -1,0 +1,12 @@
+#!/bin/sh
+# Asks for two commands at once, as the agents do, and ends after both answers.
+read -r line
+echo '{"type":"control_request","request_id":"one","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch first"}}}'
+echo '{"type":"control_request","request_id":"two","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch second"}}}'
+read -r one
+read -r two
+case $one in *'"one"'*allow* | *allow*'"one"'*) a=allowed ;; *) a=denied ;; esac
+case $two in *'"two"'*deny* | *deny*'"two"'*) b=denied ;; *) b=allowed ;; esac
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"'$a $b'"}}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":""}'
+read -r line

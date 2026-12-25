@@ -1,0 +1,21 @@
+[package]
+name = "fjodr"
+description = "Search bar for Omarchy: files on any drive and your AI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fjodr-proto.workspace = true
+fjodr-index.workspace = true
+fjodr-ai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization = "0.1"
+libc = "0.2"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+

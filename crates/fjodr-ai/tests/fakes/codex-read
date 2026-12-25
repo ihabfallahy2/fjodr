@@ -1,0 +1,3 @@
+#!/bin/sh
+export FJODR_FAKE_MODE=read
+exec /usr/bin/python3 "${0%/*}/codex.py"
