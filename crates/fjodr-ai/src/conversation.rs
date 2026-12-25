@@ -23,6 +23,7 @@ enum Cmd {
 
 struct Pending {
     request: String,
+    step: String,
     confirm: Confirm,
     shown: String,
     claude_id: Option<String>,
@@ -350,14 +351,12 @@ fn wait_codex_ready(st: &mut State, instructions: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut initialized = false;
     while Instant::now() < deadline {
-        let line = {
-            let live = st.live.as_mut().ok_or("Codex stopped")?;
-            live.proc
-                .lines
-                .recv_timeout(Duration::from_millis(200))
-                .ok()
+        let live = st.live.as_mut().ok_or("Codex stopped")?;
+        let line = match live.proc.lines.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err("Codex crashed".into()),
         };
-        let Some(line) = line else { continue };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             return Err("Codex sent a malformed message".into());
         };
@@ -536,7 +535,9 @@ fn on_ask(
         attached: st.attached.clone(),
     };
     let verdict = policy::judge(&op, &ctx);
-    let step_id = format!("s{}", st.req_seq);
+    let seq = st.req_seq;
+    st.req_seq += 1;
+    let step_id = format!("s{seq}");
     (st.emit)(Event::AiStep(Step {
         id: step_id.clone(),
         kind,
@@ -544,7 +545,7 @@ fn on_ask(
         status: StepStatus::Running,
     }));
     st.entries.push(Entry::Step(Step {
-        id: step_id,
+        id: step_id.clone(),
         kind,
         detail: detail.clone(),
         status: StepStatus::Running,
@@ -565,10 +566,10 @@ fn on_ask(
                 codex_method.as_deref(),
                 false,
             );
+            set_step(st, &step_id, StepStatus::Denied);
         }
         Verdict::Confirm => {
-            let request = format!("r{}", st.req_seq);
-            st.req_seq += 1;
+            let request = format!("r{seq}");
             let confirm = Confirm {
                 request: request.clone(),
                 kind,
@@ -578,6 +579,7 @@ fn on_ask(
             };
             st.pending = Some(Pending {
                 request: request.clone(),
+                step: step_id,
                 confirm: confirm.clone(),
                 shown: detail,
                 claude_id,
@@ -617,6 +619,35 @@ fn reply_pending(st: &mut State, pending: &Pending, allow: bool) {
         pending.codex_method.as_deref(),
         allow,
     );
+    if !allow {
+        set_step(st, &pending.step, StepStatus::Denied);
+    }
+}
+
+fn set_step(st: &mut State, id: &str, status: StepStatus) {
+    let found = st.entries.iter_mut().rev().find_map(|e| match e {
+        Entry::Step(s) if s.id == id => Some(s),
+        _ => None,
+    });
+    if let Some(step) = found {
+        step.status = status;
+        (st.emit)(Event::AiStep(step.clone()));
+    }
+}
+
+/// The agents do not report each approved step, so the end of the turn settles them.
+fn settle_steps(st: &mut State, status: StepStatus) {
+    let running: Vec<String> = st
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Step(s) if s.status == StepStatus::Running => Some(s.id.clone()),
+            _ => None,
+        })
+        .collect();
+    for id in running {
+        set_step(st, &id, status);
+    }
 }
 
 fn reply_ask(
@@ -665,6 +696,12 @@ fn finish_turn(st: &mut State, stopped: bool) {
         });
     }
     st.working = false;
+    let status = if stopped {
+        StepStatus::Failed
+    } else {
+        StepStatus::Done
+    };
+    settle_steps(st, status);
     (st.emit)(Event::AiDone { stopped });
     set_state(st, AiState::Ready, None);
     if let Some((text, context)) = st.queue.pop_front() {
@@ -749,6 +786,7 @@ fn fail(st: &mut State, error: String) {
         });
     }
     st.working = false;
+    settle_steps(st, StepStatus::Failed);
     stop_live(st);
     set_state(st, AiState::Failed, Some(error));
     (st.emit)(Event::AiDone { stopped: false });

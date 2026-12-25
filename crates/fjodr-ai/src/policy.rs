@@ -300,16 +300,15 @@ mod table {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct Tmp(PathBuf);
     impl Tmp {
         fn new() -> Self {
-            let n = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let p = std::env::temp_dir().join(format!("fjodr-ai-policy-{n}"));
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("fjodr-ai-policy-{}-{n}", std::process::id()));
             fs::create_dir_all(p.join("home/.ssh")).unwrap();
             fs::create_dir_all(p.join("home/.config/hypr")).unwrap();
             fs::create_dir_all(p.join("home/.agents/skills/omarchy")).unwrap();

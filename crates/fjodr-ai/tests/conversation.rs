@@ -1,42 +1,27 @@
 use fjodr_ai::{Conversation, Options};
-use fjodr_proto::{Agent, AiState, Event};
+use fjodr_proto::{Agent, AiState, Event, StepStatus};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 fn tmp() -> PathBuf {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let p = std::env::temp_dir().join(format!("fjodr-ai-test-{n}"));
-    fs::create_dir_all(&p).unwrap();
+    // The clock alone repeats on machines with a coarse clock source.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("fjodr-ai-test-{}-{n}", std::process::id()));
+    fs::create_dir(&p).unwrap();
     p
 }
 
-fn python() -> PathBuf {
-    PathBuf::from("/usr/bin/python3")
-}
-
-fn script(name: &str) -> PathBuf {
+/// The fakes are files of the repository: writing an executable while another
+/// test forks makes the kernel refuse to run it ("Text file busy").
+fn fake(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fakes")
         .join(name)
-}
-
-fn wrapper(dir: &Path, name: &str, fake: &str, mode: &str) -> PathBuf {
-    let path = dir.join(name);
-    let body = format!(
-        "#!/bin/sh\nexport FJODR_FAKE_MODE={mode}\nexec {} {}\n",
-        python().display(),
-        script(fake).display()
-    );
-    fs::write(&path, body).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
 struct Harness {
@@ -47,9 +32,9 @@ struct Harness {
 }
 
 impl Harness {
-    fn start(agent: Agent, fake: &str, mode: &str) -> Self {
+    fn start(agent: Agent, name: &str) -> Self {
         let dir = tmp();
-        let bin = wrapper(&dir, "agent", fake, mode);
+        let bin = fake(name);
         let (tx, rx) = mpsc::channel();
         let events = Arc::new(Mutex::new(Vec::new()));
         let events2 = events.clone();
@@ -76,6 +61,18 @@ impl Harness {
         }
     }
 
+    /// Every status each step went through, in order.
+    fn steps(&self) -> Vec<(String, StepStatus)> {
+        let events = self.events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AiStep(s) => Some((s.id.clone(), s.status)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn wait<F: Fn(&Event) -> bool>(&self, pred: F) -> Event {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
@@ -98,7 +95,7 @@ impl Drop for Harness {
 
 #[test]
 fn claude_plain_answer() {
-    let h = Harness::start(Agent::Claude, "claude.py", "plain");
+    let h = Harness::start(Agent::Claude, "claude-plain");
     h.conv.open(Some(Agent::Claude));
     h.conv.send("hello".into(), vec![]);
     let mut text = String::new();
@@ -119,7 +116,7 @@ fn claude_plain_answer() {
 
 #[test]
 fn claude_write_asks_and_deny_leaves_no_file() {
-    let h = Harness::start(Agent::Claude, "claude.py", "write");
+    let h = Harness::start(Agent::Claude, "claude-write");
     h.conv.send("create x".into(), vec![]);
     let confirm = loop {
         match h.wait(|_| true) {
@@ -136,12 +133,13 @@ fn claude_write_asks_and_deny_leaves_no_file() {
     assert!(confirm.detail.contains("hi"), "{}", confirm.detail);
     h.conv.decide(&confirm.request, false);
     h.wait(|e| matches!(e, Event::AiDone { .. }));
+    assert_eq!(h.steps().last().unwrap().1, StepStatus::Denied);
     assert!(!h.dir.join("work/x").exists());
 }
 
 #[test]
 fn claude_write_allow_creates_file() {
-    let h = Harness::start(Agent::Claude, "claude.py", "write");
+    let h = Harness::start(Agent::Claude, "claude-write");
     h.conv.send("create x".into(), vec![]);
     let confirm = loop {
         if let Event::AiConfirm(c) = h.wait(|_| true) {
@@ -155,7 +153,7 @@ fn claude_write_allow_creates_file() {
 
 #[test]
 fn secret_context_is_omitted() {
-    let h = Harness::start(Agent::Claude, "claude.py", "plain");
+    let h = Harness::start(Agent::Claude, "claude-plain");
     let secret = h.dir.join("work/.env");
     fs::create_dir_all(h.dir.join("work")).unwrap();
     fs::write(&secret, "TOKEN=fake").unwrap();
@@ -165,6 +163,7 @@ fn secret_context_is_omitted() {
         Event::Error { message } => assert!(message.contains("secrets")),
         _ => unreachable!(),
     }
+    h.wait(|e| matches!(e, Event::AiDone { .. }));
 }
 
 #[test]
@@ -207,7 +206,7 @@ fn missing_agent_is_a_clear_error() {
 
 #[test]
 fn codex_read_in_workdir_is_automatic() {
-    let h = Harness::start(Agent::Codex, "codex.py", "read");
+    let h = Harness::start(Agent::Codex, "codex-read");
     fs::create_dir_all(h.dir.join("work")).unwrap();
     fs::write(h.dir.join("work/note.txt"), "hello-from-temp\n").unwrap();
     h.conv.send("read note".into(), vec![]);
@@ -226,12 +225,34 @@ fn codex_read_in_workdir_is_automatic() {
             _ => {}
         }
     }
-    assert!(text.contains("hello-from-temp"), "{text}");
+    assert!(
+        text.contains("hello-from-temp"),
+        "{text}; events: {:?}",
+        h.events.lock().unwrap()
+    );
+    assert_eq!(h.steps().last().unwrap().1, StepStatus::Done);
+}
+
+#[test]
+fn codex_that_dies_at_start_fails_at_once() {
+    let h = Harness::start(Agent::Codex, "codex-dies");
+    let start = Instant::now();
+    h.conv.send("hello".into(), vec![]);
+    h.wait(|e| {
+        matches!(
+            e,
+            Event::AiState {
+                state: AiState::Failed,
+                ..
+            }
+        )
+    });
+    assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
 fn codex_write_asks() {
-    let h = Harness::start(Agent::Codex, "codex.py", "write");
+    let h = Harness::start(Agent::Codex, "codex-write");
     h.conv.send("create x".into(), vec![]);
     let confirm = loop {
         match h.wait(|_| true) {
@@ -248,5 +269,6 @@ fn codex_write_asks() {
     assert!(confirm.detail.contains("hi"), "{}", confirm.detail);
     h.conv.decide(&confirm.request, false);
     h.wait(|e| matches!(e, Event::AiDone { .. }));
+    assert_eq!(h.steps().last().unwrap().1, StepStatus::Denied);
     assert!(!h.dir.join("work/x").exists());
 }
