@@ -26,8 +26,12 @@ Alt+Space -> bar (QML, plugin of the Omarchy shell)
 - **Search never touches the indexed drive.** Names, sizes and dates come from the index, so a sleeping disk stays asleep.
 - **Scanning runs in its own short-lived process** (`fjodr scan`), at idle priority. A crash or its memory never reaches the service.
 - **The system never changes without a yes.** The agent runs with the user's own agent settings ignored, because those could allow
-  commands in advance. Reading is allowed, except for places that hold secrets; anything else becomes `ai.confirm`, with the exact
-  command or change. No answer is a no.
+  commands in advance. No shell command ever runs without asking, whatever the agent says the command does. Without asking, it only
+  reads single files: in its work folder, attached by the user, or in `/usr/share`, `/etc` and the Hyprland and Omarchy settings and
+  skills. Places that hold secrets are refused outright, judged on the real path. Anything else, searches included, becomes
+  `ai.confirm` with the complete operation. An approval is valid for that operation only. No answer is a no.
+- **Search results stay in the bar.** The agent receives only the files the user attaches. The socket refuses the agent and
+  everything it starts, so it can neither search nor approve its own requests.
 - **Everything shown from outside is plain text**, except the assistant's Markdown, which never loads remote resources.
 
 ## Paths
