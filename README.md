@@ -32,6 +32,19 @@ starts a new one.
 
 Run `fjodr shortcut` to set or change the shortcut. The default is `ALT + SPACE`.
 
+## T3 Code from the bar
+
+With the T3 Code desktop app and its `t3` CLI installed, type `t3` in the search
+field to see up to five active sessions in the configured project. Sessions
+waiting for your input come first. Select a row and press Enter to open it.
+
+Type `t3 <task>` and press Enter to start a new thread with that task and open
+it in T3 Code. Fjodr launches the desktop app when its local server is offline.
+Set `project_folder` to a directory in a project registered with T3 Code.
+Questions without a command still use the bar's normal AI flow.
+
+See [IDE integrations](docs/IDE_INTEGRATIONS.md) to add another command.
+
 ## Configuration
 
 User settings live in `~/.config/fjodr/config.toml`. Index data is kept in
@@ -54,7 +67,7 @@ light = "gpt-6-luna"
 standard = "gpt-6.1-terra"
 strong = "gpt-6.3-astra"
 
-# project_folder = "/home/you/Projects"
+# project_folder = "/home/you/Projects/my-project"
 ```
 
 The older form `[models] claude = "opus"` still works and always uses that model.

@@ -276,6 +276,18 @@ function validateDrive(raw) {
   }
 }
 
+function ideCommand(text, integrations) {
+  var match = /^([a-z][a-z0-9-]*)(?:\s+([\s\S]*))?$/i.exec(String(text || "").trim())
+  if (!match) return null
+  var command = match[1].toLowerCase()
+  for (var i = 0; i < integrations.length; i++) {
+    if (integrations[i].command === command) {
+      return { command: command, name: integrations[i].name, task: match[2] || "" }
+    }
+  }
+  return null
+}
+
 function parseServerEvent(line) {
   if (typeof line !== "string") return null
   var trimmed = line.replace(/^\s+|\s+$/g, "")
@@ -302,7 +314,31 @@ function parseServerEvent(line) {
       v: clampNonNegInt(obj.v, 0),
       version: sanitizePlainText(obj.version, 64),
       agents: agents,
-      agent: validAgent(obj.agent)
+      agent: validAgent(obj.agent),
+      integrations: Array.isArray(obj.integrations) ? obj.integrations.slice(0, 20).filter(function(ide) {
+        return isPlainObject(ide) && typeof ide.command === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(ide.command)
+      }).map(function(ide) {
+        return { command: ide.command, name: sanitizePlainText(ide.name, 64) || ide.command }
+      }) : []
+    }
+  }
+
+  if (ev === "ide.results") {
+    var states = ["ready", "closed", "needs_project", "unavailable"]
+    var sessions = []
+    if (Array.isArray(obj.sessions)) {
+      for (var k = 0; k < obj.sessions.length && k < 5; k++) {
+        var row = obj.sessions[k]
+        if (isPlainObject(row) && (row.state === "needs_input" || row.state === "active")) {
+          sessions.push({ item: k, title: sanitizePlainText(row.title, MAX_TITLE_LEN), state: row.state })
+        }
+      }
+    }
+    return {
+      ev: "ide.results",
+      id: clampNonNegInt(obj.id, -1),
+      state: states.indexOf(obj.state) >= 0 ? obj.state : "unavailable",
+      sessions: sessions
     }
   }
 
@@ -616,6 +652,7 @@ function conversationIsOld(entries, unfinished, lastActivityMs, nowMs) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     conversationIsOld: conversationIsOld,
+    ideCommand: ideCommand,
     nextChoice: nextChoice,
     noticeText: noticeText,
     validateProject: validateProject,

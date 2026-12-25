@@ -333,3 +333,60 @@ fn agent_has_no_socket_operations_even_with_bar_override() {
         assert_eq!(t.connect().ask(req)["message"], "untrusted agent peer");
     }
 }
+
+#[test]
+fn ide_sessions_are_bound_to_the_trusted_bars_latest_query() {
+    let mut t = Temp::new("ide");
+    t.config(&format!(
+        "project_folder='{}'",
+        t.home.join("tree").display()
+    ));
+    let bin = t.home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let cli = bin.join("t3");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4" = "thread list --json --project" ]
+echo '[{"title":"Test thread","status":"waiting","waitingForInput":true,"link":"https://app.t3.codes/threads/demo/thread-1"}]'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let query = json!({"op":"ide.query", "id":7, "command":"t3"});
+    {
+        let mut untrusted_service = Temp::new("ide-untrusted");
+        let mut untrusted = untrusted_service.start();
+        assert_eq!(untrusted.ask(query.clone())["state"], "unavailable");
+        assert_eq!(
+            untrusted.ask(json!({"op":"ide.start","id":9,"command":"t3","text":"Never sent"}))["ok"],
+            false
+        );
+    }
+
+    t.child = Some(
+        t.cmd()
+            .env("FJODR_TEST_BAR_PID", std::process::id().to_string())
+            .arg("service")
+            .spawn()
+            .unwrap(),
+    );
+    let mut bar = t.connect();
+    let hello = bar.ask(json!({"op":"hello","v":1}));
+    assert_eq!(
+        hello["integrations"],
+        json!([{"command":"t3","name":"T3 Code"}])
+    );
+    let rows = bar.ask(query);
+    assert_eq!(
+        rows["sessions"],
+        json!([{"title":"Test thread","state":"needs_input"}])
+    );
+    bar.query("normal search");
+    assert_eq!(
+        bar.ask(json!({"op":"ide.open","id":10,"query":7,"item":0}))["error"],
+        "IDE session is no longer available"
+    );
+}

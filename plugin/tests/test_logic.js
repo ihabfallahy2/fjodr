@@ -34,7 +34,8 @@ assert.strictEqual(L.sanitizePlainText({ bad: 1 }, 10), "");
     v: 1,
     version: "0.1.0",
     agents: ["claude", "codex"],
-    agent: "claude"
+    agent: "claude",
+    integrations: []
   });
 }
 
@@ -235,6 +236,33 @@ assert.strictEqual(
 
   assert.strictEqual(L.nextChoice("auto"), "light");
   assert.strictEqual(L.nextChoice("strong"), "auto");
+}
+
+{
+  const hello = L.parseServerEvent(JSON.stringify({ ev: "hello", integrations: [
+    { command: "t3", name: "T3 Code" },
+    { command: "future-ide", name: "Future IDE" },
+    { command: "invalid prefix", name: "Invalid" }
+  ] }));
+  assert.strictEqual(hello.integrations.length, 2);
+  assert.deepStrictEqual(L.ideCommand("  T3  ", hello.integrations), {
+    command: "t3", name: "T3 Code", task: ""
+  });
+  assert.strictEqual(L.ideCommand("t3 arregla esto", hello.integrations).task, "arregla esto");
+  assert.strictEqual(L.ideCommand("future-ide run", hello.integrations).name, "Future IDE");
+  assert.strictEqual(L.ideCommand("t3code", hello.integrations), null);
+  assert.strictEqual(L.ideCommand("¿Qué es t3?", hello.integrations), null);
+  assert.strictEqual(L.ideCommand("t3 tarea", []), null);
+
+  const sessions = L.parseServerEvent(JSON.stringify({ ev: "ide.results", id: 8, state: "ready", sessions: [
+    { title: "Unknown", state: "unknown" },
+    { title: "Awaiting", state: "needs_input", target: "ignored" },
+    { title: "Working", state: "active" }
+  ] }));
+  assert.deepStrictEqual(sessions.sessions, [
+    { item: 1, title: "Awaiting", state: "needs_input" },
+    { item: 2, title: "Working", state: "active" }
+  ]);
 }
 
 console.log("All FjodrLogic tests passed.");

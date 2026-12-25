@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Type `t3` for up to five T3 Code sessions in the configured project, with sessions
+  that need your input first. Select a row to open its thread.
+- Type `t3 <task>` to start a thread and go straight to it, including from a closed app.
+- A shared bar interface and a guide cover adding commands for other IDEs.
+
 ## 0.2.0
 
 - fjodr picks the model for each message: a light one for short questions, a standard one for files

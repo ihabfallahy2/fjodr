@@ -47,6 +47,14 @@ Alt+Space -> bar (QML, plugin of the Omarchy shell)
   Only the bar may start that, with the same peer check as `ai.send`. `t3 thread start` receives the message on stdin, never as
   an argument and never through a shell.
 
+## IDE commands
+
+The service advertises available IDE commands in its greeting. A bare command
+asks its adapter for a snapshot of sessions. Adding text after the command
+prepares a task and sending it requires an explicit action. Both flows use the
+same result rows and keyboard navigation. See the [adapter guide](IDE_INTEGRATIONS.md)
+for the protocol and the steps to add another IDE.
+
 ## Paths
 
 | What | Where |

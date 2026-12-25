@@ -11,9 +11,7 @@ use fjodr_proto::{
 };
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -488,49 +486,10 @@ fn open_in_t3(st: &State, text: &str) -> (&'static str, Vec<String>) {
     let (Some(t3), Some(folder)) = (&st.options.t3, &st.options.project_folder) else {
         return ("project.failed", vec!["T3 Code is not available".into()]);
     };
-    match run_t3(t3, folder, text) {
+    match crate::t3::start(t3, folder, text) {
         Ok(()) => ("project.opened", vec![]),
         Err(e) => ("project.failed", vec![e]),
     }
-}
-
-fn run_t3(t3: &Path, folder: &Path, text: &str) -> Result<(), String> {
-    let mut child = Command::new("/usr/bin/timeout")
-        .arg("30")
-        .arg(t3)
-        .args(["thread", "start"])
-        .arg(folder)
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(if err.trim().is_empty() {
-            "t3 thread start failed".into()
-        } else {
-            err.trim().to_string()
-        });
-    }
-    // The thread exists from here on, also when the window does not open.
-    let _ = Command::new("/usr/bin/timeout")
-        .arg("20")
-        .arg(t3)
-        .arg("app")
-        .arg(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    Ok(())
 }
 
 fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume: bool) {
