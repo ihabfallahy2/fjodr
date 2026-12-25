@@ -22,6 +22,7 @@ Item {
 
   property bool followEnd: true
   property string hoveredLink: ""
+  property real maxTranscriptHeight: Style.space(300)
   property alias inputItem: aiInput
 
   signal sendRequested(string text)
@@ -117,7 +118,7 @@ Item {
     Rectangle {
       visible: root.entries.length > 0
       width: parent.width
-      height: Math.min(Style.space(320), Math.max(Style.space(48), transcriptCol.implicitHeight + Style.spacing.md * 2))
+      height: Math.min(root.maxTranscriptHeight, Math.max(Style.space(48), transcriptCol.implicitHeight + Style.spacing.md * 2))
       color: Util.alpha(root.foreground, 0.03)
       border.color: Util.alpha(root.foreground, 0.14)
       border.width: 1
@@ -364,7 +365,8 @@ Item {
   Component {
     id: stepComp
     Row {
-      implicitHeight: Math.max(stepLabel.implicitHeight, Style.space(18))
+      width: transcriptCol.width
+      height: Math.max(stepLabel.implicitHeight, Style.space(18))
       spacing: Style.spacing.sm
 
       Text {

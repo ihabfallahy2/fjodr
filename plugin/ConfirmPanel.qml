@@ -157,7 +157,7 @@ BorderSurface {
 
     Rectangle {
       width: parent.width
-      height: Math.min(Style.space(180), Math.max(Style.space(44), detailText.implicitHeight + Style.spacing.sm * 2))
+      height: Math.min(Style.space(140), Math.max(Style.space(44), detailText.implicitHeight + Style.spacing.sm * 2))
       color: Util.alpha(Commons.Color.background, 0.55)
       border.color: Util.alpha(root.foreground, 0.2)
       border.width: 1
