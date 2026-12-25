@@ -8,6 +8,7 @@ use crate::{
 use fjodr_index::Index;
 use std::{
     cmp::Reverse,
+    collections::HashSet,
     fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -19,10 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 const PERIOD: u64 = 21600;
+const MAX_SCANS: usize = 3;
 struct Scan {
     child: Child,
     pidfd: OwnedFd,
     id: u64,
+    disk: String,
 }
 impl Drop for Scan {
     fn drop(&mut self) {
@@ -59,6 +62,7 @@ fn start(v: &Volume) -> io::Result<Scan> {
         child,
         pidfd: unsafe { OwnedFd::from_raw_fd(fd) },
         id: v.generation,
+        disk: v.disk.clone(),
     })
 }
 fn failure(v: &mut Volume) {
@@ -67,7 +71,22 @@ fn failure(v: &mut Volume) {
     v.failures = (v.failures + 1).min(7);
     v.due = Some(Instant::now() + Duration::from_secs(60 << (v.failures - 1)))
 }
-type Opened = (u64, bool, io::Result<(Index, i64)>);
+fn external_period() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(secs) = std::env::var("FJODR_TEST_EXTERNAL_PERIOD")
+        && let Ok(n) = secs.parse::<u64>()
+    {
+        return Duration::from_secs(n.max(1));
+    }
+    Duration::from_secs(86400)
+}
+#[derive(Clone, Copy)]
+enum OpenKind {
+    Initial,
+    Partial,
+    Final,
+}
+type Opened = (u64, OpenKind, io::Result<(Index, i64)>);
 struct Monitor {
     cat: Arc<Catalog>,
     send: mpsc::Sender<Opened>,
@@ -75,13 +94,13 @@ struct Monitor {
     next: u64,
 }
 impl Monitor {
-    fn open(&self, v: &Volume, initial: bool) {
+    fn open(&self, v: &Volume, kind: OpenKind) {
         let (path, root, id) = (v.segment.clone(), v.mount.root.clone(), v.generation);
         let tx = self.send.clone();
         let wake = self.wake.clone();
         thread::spawn(move || {
             let result = Index::open(&path, &root).and_then(|i| Ok((i, path.metadata()?.mtime())));
-            let _ = tx.send((id, initial, result));
+            let _ = tx.send((id, kind, result));
             let _ = wake.send(&[1]);
         });
     }
@@ -101,6 +120,7 @@ impl Monitor {
                 m.id,
                 drives::hash((&policy.exclude_names, &policy.exclude_paths))
             );
+            let disk = drives::disk_id(&m.root);
             let v = Volume {
                 mount: m,
                 segment: self.cat.home.join(".cache/fjodr").join(name),
@@ -114,28 +134,28 @@ impl Monitor {
                 failures: 0,
                 changes: vec![],
                 generation: self.next,
+                disk,
             };
-            self.open(&v, true);
+            self.open(&v, OpenKind::Initial);
             vs.push(v);
         }
         Ok(())
     }
-    fn finish(&self, (id, initial, result): Opened) {
+    fn finish(&self, (id, kind, result): Opened) {
         let mut vs = self.cat.volumes.lock().unwrap();
         let Some(v) = vs.iter_mut().find(|v| v.generation == id) else {
             return;
         };
-        v.busy = false;
         v.opening = false;
         match result {
             Ok((mut index, time)) => {
                 // The overlay is in memory. A restart must repair a segment that had edits.
                 let marker = v.segment.with_extension("dirty");
-                if initial && marker.exists() {
+                if matches!(kind, OpenKind::Initial) && marker.exists() {
                     v.due = Some(Instant::now());
                     v.dirty = true
                 }
-                if !initial && v.changes.is_empty() {
+                if matches!(kind, OpenKind::Final) && v.changes.is_empty() {
                     let _ = fs::remove_file(marker);
                     v.dirty = false
                 }
@@ -144,18 +164,29 @@ impl Monitor {
                 }
                 v.index = Some(Arc::new(RwLock::new(index)));
                 v.scanned = Some(time);
-                v.failures = 0;
-                if v.due.is_none() {
-                    if initial && v.mount.external {
-                        v.due = Some(Instant::now())
-                    } else if !v.mount.external {
-                        let age = now().saturating_sub(time).max(0) as u64;
-                        v.due =
-                            Some(Instant::now() + Duration::from_secs(PERIOD.saturating_sub(age)))
+                if matches!(kind, OpenKind::Final) {
+                    v.busy = false;
+                    v.failures = 0;
+                }
+                if matches!(kind, OpenKind::Initial) {
+                    v.failures = 0;
+                    if v.due.is_none() {
+                        if v.mount.external {
+                            v.due = Some(Instant::now())
+                        } else {
+                            let age = now().saturating_sub(time).max(0) as u64;
+                            v.due = Some(
+                                Instant::now() + Duration::from_secs(PERIOD.saturating_sub(age)),
+                            )
+                        }
                     }
+                } else if matches!(kind, OpenKind::Final) && v.due.is_none() && !v.mount.external {
+                    let age = now().saturating_sub(time).max(0) as u64;
+                    v.due = Some(Instant::now() + Duration::from_secs(PERIOD.saturating_sub(age)))
                 }
             }
-            Err(_) if initial => v.due = Some(Instant::now()),
+            Err(_) if matches!(kind, OpenKind::Partial) => {}
+            Err(_) if matches!(kind, OpenKind::Initial) => v.due = Some(Instant::now()),
             Err(_) => failure(v),
         }
     }
@@ -165,6 +196,21 @@ fn pollfd(fd: i32, events: i16) -> libc::pollfd {
         fd,
         events,
         revents: 0,
+    }
+}
+fn schedule_external(vs: &mut [Volume], watch: &Watch) {
+    let now = Instant::now();
+    for v in vs.iter_mut() {
+        if !v.mount.external || v.busy || v.opening || v.index.is_none() || v.failures > 0 {
+            continue;
+        }
+        if watch.covers(&v.mount.root) {
+            if v.due.is_some_and(|t| t > now) {
+                v.due = None
+            }
+        } else if v.due.is_none() {
+            v.due = Some(now + external_period())
+        }
     }
 }
 pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::Result<()> {
@@ -178,7 +224,7 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
     monitor.reconcile(false)?;
     let mut watch = Watch::new(&cat)?;
     let mut mounts = fs::File::open("/proc/self/mountinfo")?;
-    let mut scan: Option<Scan> = None;
+    let mut scans: Vec<Scan> = vec![];
     loop {
         while let Ok(result) = done.try_recv() {
             monitor.finish(result)
@@ -186,20 +232,30 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
         let mut timeout = -1;
         {
             let mut vs = cat.volumes.lock().unwrap();
-            if scan
-                .as_ref()
-                .is_some_and(|s| !vs.iter().any(|v| v.generation == s.id))
-            {
-                scan = None
-            }
+            scans.retain(|s| vs.iter().any(|v| v.generation == s.id));
             let now = Instant::now();
-            if scan.is_none()
-                && !vs.iter().any(|v| v.busy)
-                && let Some(v) = vs
-                    .iter_mut()
-                    .filter(|v| !v.opening && v.due.is_some())
-                    // Of those already due, the drive that holds home goes first, external ones last.
-                    .min_by_key(|v| {
+            for v in vs.iter_mut() {
+                if v.busy && !v.opening && v.segment.exists() {
+                    let mtime = v.segment.metadata().ok().map(|m| m.mtime());
+                    if v.index.is_none() || mtime.is_some_and(|t| v.scanned != Some(t)) {
+                        v.opening = true;
+                        monitor.open(v, OpenKind::Partial);
+                    }
+                }
+            }
+            let busy_disks: HashSet<_> = scans.iter().map(|s| s.disk.clone()).collect();
+            while scans.len() < MAX_SCANS {
+                let Some(i) = vs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| {
+                        !v.opening
+                            && !v.busy
+                            && v.due.is_some_and(|d| d <= now)
+                            && !busy_disks.contains(&v.disk)
+                            && !scans.iter().any(|s| s.disk == v.disk)
+                    })
+                    .min_by_key(|(_, v)| {
                         let root = &v.mount.root;
                         let near = if cat.home.starts_with(root) {
                             root.as_os_str().len()
@@ -208,40 +264,55 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
                         };
                         (v.due.max(Some(now)), v.mount.external, Reverse(near))
                     })
-            {
-                let left = v.due.unwrap().saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    v.due = None;
-                    v.changes.clear();
-                    match start(v) {
-                        Ok(child) => {
-                            scan = Some(child);
-                            v.busy = true
-                        }
-                        Err(e) => {
-                            eprintln!("scan launch failed: {e}");
-                            failure(v);
-                            continue;
-                        }
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                let v = &mut vs[i];
+                v.due = None;
+                v.changes.clear();
+                match start(v) {
+                    Ok(child) => {
+                        scans.push(child);
+                        v.busy = true
                     }
-                } else {
-                    timeout = left.as_millis().max(1) as i32
+                    Err(e) => {
+                        eprintln!("scan launch failed: {e}");
+                        failure(v);
+                    }
                 }
             }
         }
         if watch.expand(&cat) {
             timeout = 0
+        } else {
+            schedule_external(&mut cat.volumes.lock().unwrap(), &watch);
         }
-        let mut fds = [
+        {
+            let vs = cat.volumes.lock().unwrap();
+            if let Some(due) = vs.iter().filter_map(|v| v.due).min() {
+                let left = due.saturating_duration_since(Instant::now());
+                timeout = if left.is_zero() {
+                    0
+                } else {
+                    left.as_millis().max(1) as i32
+                };
+            }
+            if !scans.is_empty() {
+                timeout = if timeout < 0 { 50 } else { timeout.min(50) };
+            }
+        }
+        let mut fds = vec![
             pollfd(rx.as_raw_fd(), libc::POLLIN),
             pollfd(watch.file.as_raw_fd(), libc::POLLIN),
             pollfd(mounts.as_raw_fd(), libc::POLLPRI),
-            pollfd(
-                scan.as_ref().map_or(-1, |s| s.pidfd.as_raw_fd()),
-                libc::POLLIN,
-            ),
         ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) } < 0 {
+        fds.extend(
+            scans
+                .iter()
+                .map(|s| pollfd(s.pidfd.as_raw_fd(), libc::POLLIN)),
+        );
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -279,14 +350,24 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
             monitor.reconcile(reset)?;
             watch = Watch::new(&cat)?;
         }
-        if fds[3].revents != 0
-            && let Some(mut s) = scan.take()
-        {
+        let mut finished = vec![];
+        for (i, fd) in fds.iter().enumerate().skip(3) {
+            if fd.revents != 0 {
+                finished.push(i - 3)
+            }
+        }
+        for scan_i in finished.into_iter().rev() {
+            if scan_i >= scans.len() {
+                continue;
+            }
+            let mut s = scans.remove(scan_i);
             let success = s.child.wait()?.success();
             let mut vs = cat.volumes.lock().unwrap();
             if let Some(v) = vs.iter_mut().find(|v| v.generation == s.id) {
                 if success {
-                    monitor.open(v, false)
+                    v.busy = true;
+                    v.opening = true;
+                    monitor.open(v, OpenKind::Final)
                 } else {
                     failure(v)
                 }
