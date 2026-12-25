@@ -99,6 +99,14 @@ pub fn mounted_since(root: &Path) -> Option<String> {
     (result == 0 && st.stx_mask & STATX_MNT_ID_UNIQUE != 0)
         .then(|| format!("{} {}", boot.trim(), st.stx_mnt_id))
 }
+/// How long the sizes and dates of a `slow_stat` drive may be reused. Names are always read again, and
+/// changes made on this computer arrive by themselves: only another computer can make them wrong.
+pub const FULL_READ: std::time::Duration = std::time::Duration::from_secs(30 * 86400);
+/// Whether `path` was written less than `limit` ago.
+pub fn recent(path: &Path, limit: std::time::Duration) -> bool {
+    let written = path.metadata().and_then(|m| m.modified());
+    written.is_ok_and(|t| t.elapsed().is_ok_and(|age| age < limit))
+}
 /// Linux finds a name in an exFAT folder by reading it from the start, under one lock for the whole
 /// drive. More threads only wait for each other there, with the processor busy.
 pub fn slow_stat(root: &Path) -> bool {
@@ -290,4 +298,22 @@ fn mount_selection() {
     );
     assert_eq!(mounts.len(), 3);
     assert!(mounts.iter().any(|m| m.external && m.label == "My Disk"));
+}
+
+#[test]
+fn a_full_read_expires() {
+    use std::time::{Duration, SystemTime};
+    let path = std::env::temp_dir().join(format!("fjodr-full-{}", std::process::id()));
+    assert!(!recent(&path, FULL_READ), "never read");
+    fs::write(&path, b"").unwrap();
+    assert!(recent(&path, FULL_READ));
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    for wrong in [
+        SystemTime::now() - FULL_READ,
+        SystemTime::now() + Duration::from_secs(3600),
+    ] {
+        file.set_modified(wrong).unwrap();
+        assert!(!recent(&path, FULL_READ));
+    }
+    fs::remove_file(path).unwrap();
 }

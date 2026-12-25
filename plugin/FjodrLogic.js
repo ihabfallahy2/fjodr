@@ -209,7 +209,7 @@ function validateEntry(raw) {
     var values = []
     if (Array.isArray(raw.values)) {
       for (var n = 0; n < raw.values.length && values.length < 8; n++) {
-        values.push(sanitizePlainText(raw.values[n], 256))
+        values.push(sanitizePlainText(raw.values[n], 4000))
       }
     }
     return { type: "notice", code: code, values: values }
@@ -230,6 +230,23 @@ function nextChoice(choice) {
   if (choice === "light") return "standard"
   if (choice === "standard") return "strong"
   return "auto"
+}
+
+// A question about a project, or null. The answer names its request.
+function validateProject(raw) {
+  if (!raw || typeof raw !== "object") return null
+  var request = sanitizePlainText(raw.request, 128)
+  var text = sanitizePlainText(raw.text, MAX_MARKDOWN_LEN)
+  return request && text ? { request: request, text: text } : null
+}
+
+// One line for a step: "Bash\ncommand: ls -l\ndescription: List" is "ls -l · description: List".
+function stepLine(detail) {
+  var lines = String(detail || "").slice(0, 2000).split("\n").map(function(l) { return l.trim() })
+  lines = lines.filter(function(l) { return l.length > 0 })
+  if (lines.length > 1) lines.shift()
+  if (lines.length > 0) lines[0] = lines[0].replace(/^(command|file_path|notebook_path|pattern|url|query): /, "")
+  return lines.join(" · ").slice(0, 300)
 }
 
 function noticeText(strings, code, values) {
@@ -370,7 +387,7 @@ function parseServerEvent(line) {
       model: typeof obj.model === "string" ? sanitizePlainText(obj.model, 64) : "",
       tier: validTier(obj.tier),
       choice: validChoice(obj.choice),
-      project: typeof obj.project === "string" ? sanitizePlainText(obj.project, MAX_MARKDOWN_LEN) : ""
+      project: validateProject(obj.project)
     }
   }
 
@@ -420,9 +437,10 @@ function parseServerEvent(line) {
   }
 
   if (ev === "ai.project") {
-    var projectText = sanitizePlainText(obj.text, MAX_MARKDOWN_LEN)
-    if (!projectText) return null
-    return { ev: "ai.project", text: projectText }
+    var project = validateProject(obj)
+    if (!project) return null
+    project.ev = "ai.project"
+    return project
   }
 
   return null
@@ -597,6 +615,8 @@ if (typeof module !== "undefined" && module.exports) {
     conversationIsOld: conversationIsOld,
     nextChoice: nextChoice,
     noticeText: noticeText,
+    validateProject: validateProject,
+    stepLine: stepLine,
     PROTO_VERSION: PROTO_VERSION,
     MAX_DETAIL_LEN: MAX_DETAIL_LEN,
     MAX_REASON_LEN: MAX_REASON_LEN,

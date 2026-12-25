@@ -282,7 +282,8 @@ pub fn result_done(msg: &Value) -> Option<Result<(), String>> {
             .get("result")
             .and_then(Value::as_str)
             .unwrap_or("the agent failed");
-        return Some(Err(classify_error(text)));
+        // The caller recognizes limits by the original words.
+        return Some(Err(text.to_owned()));
     }
     Some(Ok(()))
 }

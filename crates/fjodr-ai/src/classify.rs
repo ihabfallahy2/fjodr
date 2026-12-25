@@ -88,8 +88,47 @@ fn starts_as_question(folded: &str) -> bool {
     STARTS.iter().any(|s| t.starts_with(s)) || t.ends_with('?')
 }
 
+const POLITE: &[&str] = &[
+    "can you ",
+    "could you ",
+    "would you ",
+    "puedes ",
+    "podrias ",
+    "me puedes ",
+    "me podrias ",
+];
+
+/// "Can you …?" asks for something to be done, not for an answer.
+fn asks_to_act(folded: &str) -> bool {
+    let start = folded.trim_start_matches(|c: char| !c.is_alphanumeric());
+    POLITE.iter().any(|p| start.starts_with(p))
+}
+
 fn is_project(folded: &str) -> bool {
-    if starts_as_question(folded) {
+    if starts_as_question(folded) && !asks_to_act(folded) {
+        return false;
+    }
+    // Talking about software is not asking for it.
+    const ABOUT: &[&str] = &[
+        "explain",
+        "describe",
+        "summarize",
+        "tell",
+        "explica",
+        "explicame",
+        "explicar",
+        "explicarme",
+        "resume",
+        "dime",
+        "decirme",
+        "cuentame",
+        "no",
+        "not",
+        "don",
+        "never",
+        "nunca",
+    ];
+    if words(folded).iter().take(4).any(|w| ABOUT.contains(w)) {
         return false;
     }
     // Creating a file, folder or directory is a computer change, not a software project.
@@ -165,18 +204,42 @@ fn makes_software(words: &[&str]) -> bool {
         "web",
         "webapp",
     ];
+    // Before the verb: "how to build a website".
+    const ASKING: &[&str] = &["how", "como", "why", "what", "que", "without", "sin"];
+    // "haz una busqueda web", "make a web search", "make the app bigger".
+    const OTHER: &[&str] = &[
+        "search",
+        "busqueda",
+        "consulta",
+        "captura",
+        "screenshot",
+        "resumen",
+        "summary",
+    ];
+    const CHANGE: &[&str] = &["make", "haz", "hazme", "hacer"];
+    const KNOWN: &[&str] = &["the", "this", "that", "la", "esta", "el", "este"];
     const LINKS: &[&str] = &[
         "to", "for", "in", "on", "of", "from", "with", "para", "en", "de", "del", "con", "al",
     ];
     words.iter().enumerate().any(|(i, verb)| {
         let spanish = SPANISH.contains(verb);
         let make = spanish || ENGLISH.contains(verb);
-        (make || BEGIN.contains(verb))
-            && words[i + 1..]
-                .iter()
-                .take(5)
-                .take_while(|w| !LINKS.contains(w) && !(spanish && **w == "a"))
-                .any(|w| PROJECT.contains(w) || make && SOFTWARE.contains(w))
+        if !(make || BEGIN.contains(verb)) || words[..i].iter().any(|w| ASKING.contains(w)) {
+            return false;
+        }
+        let object: Vec<_> = words[i + 1..]
+            .iter()
+            .take(5)
+            .take_while(|w| !LINKS.contains(w) && !(spanish && **w == "a"))
+            .collect();
+        if object.iter().any(|w| OTHER.contains(w))
+            || CHANGE.contains(verb) && object.first().is_some_and(|w| KNOWN.contains(w))
+        {
+            return false;
+        }
+        object
+            .iter()
+            .any(|w| PROJECT.contains(w) || make && SOFTWARE.contains(w))
     })
 }
 
@@ -263,19 +326,10 @@ fn is_standard(folded: &str, original: &str) -> bool {
         "conecta",
         "desconect",
     ];
-    const POLITE: &[&str] = &[
-        "can you ",
-        "could you ",
-        "puedes ",
-        "podrias ",
-        "me puedes ",
-    ];
-    let start = folded.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let asks_to_act = POLITE.iter().any(|p| start.starts_with(p));
     let acts = words(folded)
         .iter()
         .any(|w| OPS.contains(w) || STEMS.iter().any(|s| w.starts_with(s)));
-    if (asks_to_act || !starts_as_question(folded)) && acts {
+    if (asks_to_act(folded) || !starts_as_question(folded)) && acts {
         return true;
     }
     has_phrase(folded, "does not work")
@@ -338,6 +392,20 @@ mod tests {
             ("Crea una aplicación para mis recetas", false, Kind::Project),
             ("hazme un proyecto nuevo", false, Kind::Project),
             ("haz una pequeña web", false, Kind::Project),
+            ("Can you build a new project?", false, Kind::Project),
+            ("¿Podrías desarrollar una app?", false, Kind::Project),
+            ("I want to create an app like Spotify", false, Kind::Project),
+            ("Haz una búsqueda web", false, Kind::Light),
+            ("make a web search about foxes", false, Kind::Light),
+            ("No quiero crear un proyecto", false, Kind::Standard),
+            ("Explain how to build a website", false, Kind::Light),
+            (
+                "can you tell me how to build a website?",
+                false,
+                Kind::Light,
+            ),
+            ("explica el refactor del módulo", false, Kind::Light),
+            ("make the app fullscreen", false, Kind::Light),
             ("crea un reporte de WhatsApp", false, Kind::Standard),
             (
                 "crea un acceso directo a la app Spotify",

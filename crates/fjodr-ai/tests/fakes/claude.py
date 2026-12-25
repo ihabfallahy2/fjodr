@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -97,6 +98,13 @@ def route_reply(prompt):
         )
         emit({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
         return True
+    if prompt.startswith("UNTIL_STOPPED"):
+        return "stop"
+    if prompt.startswith("TEXT_QUOTA"):
+        emit({"type": "result", "subtype": "error", "is_error": True, "result": "rate limit exceeded"})
+        return True
+    if prompt.startswith("QUOTA_LATER"):
+        time.sleep(0.6)
     if prompt.startswith("QUOTA"):
         emit(
             {
@@ -149,6 +157,7 @@ def route_reply(prompt):
 def main():
     fixture = "claude_write.jsonl" if MODE == "write" else "claude_plain.jsonl"
     rows = load(fixture)
+    log_model("boot")
     if "--model" in sys.argv:
         log_model("start " + sys.argv[sys.argv.index("--model") + 1])
     # init first, as a started process would
@@ -237,6 +246,11 @@ def main():
             continue
         if msg.get("type") == "control_request":
             req = msg.get("request") or {}
+            if req.get("subtype") == "interrupt":
+                log_model("interrupt")
+                # The end of the stopped turn comes late, and as a limit.
+                time.sleep(0.4)
+                route_reply("QUOTA")
             if req.get("subtype") == "set_model":
                 model = req.get("model") or ""
                 log = Path(os.getcwd()) / "model.log"
@@ -271,6 +285,8 @@ def main():
         handled = route_reply(prompt)
         if handled == "wait":
             pending_marker_after_step = True
+            continue
+        if handled == "stop":
             continue
         if handled == "quota":
             pending_quota_after_step = True

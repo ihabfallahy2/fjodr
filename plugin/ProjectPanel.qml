@@ -87,6 +87,10 @@ BorderSurface {
       }
       root.dismissed()
       event.accepted = true
+    } else if (event.text.length > 0 && event.text.charCodeAt(0) >= 32) {
+      // Someone is writing and has not seen the question: no key of a text may answer it.
+      root.restartGuard()
+      event.accepted = true
     }
   }
 
@@ -134,6 +138,7 @@ BorderSurface {
         accent: root.accent
         fontFamily: root.fontFamily
         onClicked: root.submit("here")
+          Keys.forwardTo: [root]
 
         Rectangle {
           visible: hereBtn.activeFocus
@@ -152,6 +157,7 @@ BorderSurface {
         accent: root.accent
         fontFamily: root.fontFamily
         onClicked: root.submit("t3")
+          Keys.forwardTo: [root]
 
         Rectangle {
           visible: t3Btn.activeFocus

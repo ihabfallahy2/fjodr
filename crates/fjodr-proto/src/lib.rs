@@ -95,7 +95,10 @@ pub enum Request {
     AiChoose { choice: Choice },
     /// Answers a pending project question. Only the bar may send this.
     #[serde(rename = "ai.project")]
-    AiProject { answer: ProjectAnswer },
+    AiProject {
+        request: String,
+        answer: ProjectAnswer,
+    },
 }
 
 fn default_limit() -> usize {
@@ -160,9 +163,9 @@ pub enum Event {
         tier: Option<Tier>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<Choice>,
-        /// Text of a project question that is waiting for the user.
+        /// A project question that is waiting for the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        project: Option<String>,
+        project: Option<ProjectAsk>,
     },
     /// Text to append to the current answer. Markdown.
     #[serde(rename = "ai.text")]
@@ -187,7 +190,14 @@ pub enum Event {
     },
     /// A project question is waiting. The message was not sent.
     #[serde(rename = "ai.project")]
-    AiProject { text: String },
+    AiProject(ProjectAsk),
+}
+
+/// The answer names the same `request`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectAsk {
+    pub request: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -384,10 +394,12 @@ mod tests {
                 choice: Choice::Auto
             }
         );
-        let r: Request = serde_json::from_str(r#"{"op":"ai.project","answer":"here"}"#).unwrap();
+        let r: Request =
+            serde_json::from_str(r#"{"op":"ai.project","request":"a","answer":"here"}"#).unwrap();
         assert_eq!(
             r,
             Request::AiProject {
+                request: "a".into(),
                 answer: ProjectAnswer::Here
             }
         );

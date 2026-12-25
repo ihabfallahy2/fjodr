@@ -194,7 +194,7 @@ assert.strictEqual(
     pending: []
   }));
   assert.strictEqual(oldSnap.model, "");
-  assert.strictEqual(oldSnap.project, "");
+  assert.strictEqual(oldSnap.project, null);
 
   const snap = L.parseServerEvent(JSON.stringify({
     ev: "ai.snapshot",
@@ -205,11 +205,11 @@ assert.strictEqual(
     model: "Haiku",
     tier: "light",
     choice: "auto",
-    project: "Create a new project"
+    project: { request: "r1", text: "Create a new project" }
   }));
   assert.strictEqual(snap.model, "Haiku");
   assert.strictEqual(snap.choice, "auto");
-  assert.strictEqual(snap.project, "Create a new project");
+  assert.deepStrictEqual(snap.project, { request: "r1", text: "Create a new project" });
   assert.strictEqual(snap.entries[0].type, "notice");
   assert.deepStrictEqual(snap.entries[0].values, ["Claude", "Codex"]);
 
@@ -222,9 +222,15 @@ assert.strictEqual(
 
   const project = L.parseServerEvent(JSON.stringify({
     ev: "ai.project",
+    request: "r2",
     text: "build a website"
   }));
   assert.strictEqual(project.text, "build a website");
+  assert.strictEqual(project.request, "r2");
+  assert.strictEqual(L.parseServerEvent(JSON.stringify({ ev: "ai.project", text: "no request" })), null);
+  assert.strictEqual(L.stepLine("Bash\ncommand: ls -l\ndescription: List"), "ls -l · description: List");
+  assert.strictEqual(L.stepLine("rg -n x"), "rg -n x");
+  assert.ok(L.stepLine("Write\nfile_path: /a\ncontent: " + "x\n".repeat(5000)).length <= 300);
 
   assert.strictEqual(L.nextChoice("auto"), "light");
   assert.strictEqual(L.nextChoice("strong"), "auto");

@@ -6,7 +6,8 @@ use crate::models::{self, display_name};
 use crate::policy::{self, Attachment, Ctx, Verdict};
 use crate::process::AgentProcess;
 use fjodr_proto::{
-    Agent, AiState, Choice, Confirm, Entry, Event, ProjectAnswer, Step, StepKind, StepStatus, Tier,
+    Agent, AiState, Choice, Confirm, Entry, Event, ProjectAnswer, ProjectAsk, Step, StepKind,
+    StepStatus, Tier,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 
 /// The light model replies with only this when it cannot answer well.
 pub const STEP_MARKER: &str = "FJODR_NEED_STANDARD";
+/// How long a stopped turn may take to end.
+const DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
 enum Cmd {
     Open(Option<Agent>),
@@ -27,13 +30,15 @@ enum Cmd {
         text: String,
         context: Vec<Attachment>,
         omitted: bool,
+        /// The agent the user saw when sending it.
+        meant: Option<Agent>,
     },
     Decide {
         request: String,
         allow: bool,
     },
     Choose(Choice),
-    Project(ProjectAnswer),
+    Project(String, ProjectAnswer),
     Stop,
     Reset,
     Shutdown,
@@ -47,6 +52,12 @@ struct Pending {
     since: Instant,
 }
 
+struct Message {
+    text: String,
+    context: Vec<Attachment>,
+    meant: Option<Agent>,
+}
+
 struct Live {
     agent: Agent,
     proc: AgentProcess,
@@ -58,6 +69,8 @@ struct Live {
     started: bool,
     /// The model Claude confirmed. `--model` alone would not report one that does not exist.
     model: Option<String>,
+    /// Claude runs with its own default model: started without `--model`, and never set since.
+    on_default: bool,
 }
 
 struct State {
@@ -69,7 +82,7 @@ struct State {
     pending: Option<Pending>,
     live: Option<Live>,
     waiting: VecDeque<Value>,
-    queue: VecDeque<(String, Vec<Attachment>)>,
+    queue: VecDeque<Message>,
     attached: Vec<Attachment>,
     assistant: String,
     last_use: Instant,
@@ -83,13 +96,23 @@ struct State {
     tier: Tier,
     model: String,
     cli_default: bool,
-    pending_project: Option<String>,
+    /// Models the agents refused. They are not tried again.
+    missing: Vec<(Agent, String)>,
+    /// What Codex uses by itself. Its threads remember the last model, also one that failed.
+    codex_default: Option<String>,
+    pending_project: Option<ProjectAsk>,
+    /// A stopped turn that has not ended yet. Nothing it still says counts.
+    draining: Option<Instant>,
     last_text: String,
     last_context: Vec<Attachment>,
+    /// Text that can still turn out to be the marker. Any model may repeat it from earlier in the
+    /// conversation, and the user never sees it.
     hold: String,
     holding: bool,
     stepped: bool,
     step_started: bool,
+    /// A step that needed the user, or was refused. Reading an attached file is not one.
+    acted: bool,
     quota_tried: bool,
     quota_reset: Option<String>,
     quota_hit: bool,
@@ -117,7 +140,9 @@ struct Shared {
     model: String,
     tier: Tier,
     choice: Choice,
-    project: Option<String>,
+    project: Option<ProjectAsk>,
+    /// The agent that receives what the user sends now.
+    meant: Option<Agent>,
 }
 
 impl Handle {
@@ -133,6 +158,7 @@ impl Handle {
             tier: Tier::Light,
             choice: Choice::Auto,
             project: None,
+            meant: None,
         }));
         let shared2 = shared.clone();
         let emit: Arc<dyn Fn(Event) + Send + Sync> = Arc::from(emit);
@@ -141,6 +167,11 @@ impl Handle {
     }
 
     pub fn open(&self, agent: Option<Agent>) {
+        if agent.is_some()
+            && let Ok(mut s) = self.shared.lock()
+        {
+            s.meant = agent;
+        }
         let _ = self.tx.send(Cmd::Open(agent));
     }
     pub fn send_text(&self, text: String, context: Vec<PathBuf>) {
@@ -150,7 +181,9 @@ impl Handle {
             .iter()
             .filter_map(|path| Attachment::pin(path, &home))
             .collect();
+        let meant = self.shared.lock().ok().and_then(|s| s.meant);
         let _ = self.tx.send(Cmd::Send {
+            meant,
             text,
             omitted: n != context.len(),
             context,
@@ -162,8 +195,8 @@ impl Handle {
     pub fn choose(&self, choice: Choice) {
         let _ = self.tx.send(Cmd::Choose(choice));
     }
-    pub fn project(&self, answer: ProjectAnswer) {
-        let _ = self.tx.send(Cmd::Project(answer));
+    pub fn project(&self, request: String, answer: ProjectAnswer) {
+        let _ = self.tx.send(Cmd::Project(request, answer));
     }
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
@@ -226,13 +259,17 @@ fn worker(
         tier: Tier::Light,
         model: String::new(),
         cli_default: false,
+        missing: Vec::new(),
+        codex_default: None,
         pending_project: None,
+        draining: None,
         last_text: String::new(),
         last_context: Vec::new(),
         hold: String::new(),
         holding: false,
         stepped: false,
         step_started: false,
+        acted: false,
         quota_tried: false,
         quota_reset: None,
         quota_hit: false,
@@ -257,6 +294,7 @@ fn worker(
         if let Some(retry) = st.retry.take() {
             apply_retry(&mut st, retry);
         }
+        advance(&mut st);
         publish(&st, &shared);
     }
 }
@@ -295,6 +333,7 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
             text,
             context,
             omitted,
+            meant,
         } => {
             st.last_use = Instant::now();
             if st.agent.is_none() {
@@ -306,11 +345,11 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
                     message: "Attachment unavailable or contains secrets. It was left out.".into(),
                 });
             }
-            if st.working || st.pending.is_some() || st.pending_project.is_some() {
-                st.queue.push_back((text, context));
-                return;
-            }
-            consider_turn(st, text, context);
+            st.queue.push_back(Message {
+                text,
+                context,
+                meant,
+            });
         }
         Cmd::Decide { request, allow } => {
             st.last_use = Instant::now();
@@ -325,17 +364,21 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
             st.choice = choice;
             set_state(st, st.ai_state, None);
         }
-        Cmd::Project(answer) => {
+        Cmd::Project(request, answer) => {
             st.last_use = Instant::now();
-            answer_project(st, answer);
+            answer_project(st, &request, answer);
         }
         Cmd::Stop => {
             st.last_use = Instant::now();
             deny_all(st);
-            interrupt(st);
-            st.queue.clear();
+            st.retry = None;
             st.pending_project = None;
+            if st.working && st.live.is_some() {
+                interrupt(st);
+                st.draining = Some(Instant::now());
+            }
             finish_turn(st, true);
+            drop_queue(st);
         }
         Cmd::Reset => {
             reset_conversation(st);
@@ -354,11 +397,40 @@ fn refresh_choice(st: &mut State) {
     }
 }
 
+/// Starts the next message once nothing else is going on. The only place that takes from the queue.
+fn advance(st: &mut State) {
+    while !st.working
+        && st.pending.is_none()
+        && st.pending_project.is_none()
+        && st.draining.is_none()
+        && st.retry.is_none()
+        && let Some(message) = st.queue.pop_front()
+    {
+        // The user gave these files to the other agent. This one gets them only if asked again.
+        if !message.context.is_empty() && message.meant.is_some() && message.meant != st.agent {
+            push_notice(st, "queue.unsent", vec![message.text]);
+            continue;
+        }
+        consider_turn(st, message.text, message.context);
+    }
+}
+
+/// Messages that will not be sent any more go back to the user, with their text.
+fn drop_queue(st: &mut State) {
+    while let Some(message) = st.queue.pop_front() {
+        push_notice(st, "queue.unsent", vec![message.text]);
+    }
+}
+
 fn consider_turn(st: &mut State, text: String, context: Vec<Attachment>) {
     let kind = classify::classify(&text, !context.is_empty());
-    if kind == Kind::Project && project_panel(st) {
-        st.pending_project = Some(text.clone());
-        (st.emit)(Event::AiProject { text });
+    if kind == Kind::Project
+        && project_panel(st)
+        && let Some(request) = new_id()
+    {
+        let ask = ProjectAsk { request, text };
+        st.pending_project = Some(ask.clone());
+        (st.emit)(Event::AiProject(ask));
         set_state(st, AiState::Ready, None);
         return;
     }
@@ -387,8 +459,9 @@ fn project_panel(st: &State) -> bool {
     st.options.project_folder.is_some() && st.options.t3.as_ref().is_some_and(|p| p.exists())
 }
 
-fn answer_project(st: &mut State, answer: ProjectAnswer) {
-    let Some(text) = st.pending_project.take() else {
+fn answer_project(st: &mut State, request: &str, answer: ProjectAnswer) {
+    // An answer to an earlier question must not start another project.
+    let Some(ProjectAsk { text, .. }) = st.pending_project.take_if(|p| p.request == request) else {
         return;
     };
     match answer {
@@ -404,6 +477,7 @@ fn answer_project(st: &mut State, answer: ProjectAnswer) {
         }
         ProjectAnswer::T3 => {
             let notice = open_in_t3(st, &text);
+            st.entries.push(Entry::User { text });
             push_notice(st, notice.0, notice.1);
             set_state(st, AiState::Ready, None);
         }
@@ -464,13 +538,16 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume
         st.entries.push(Entry::User { text: text.clone() });
         st.stepped = false;
         st.quota_tried = false;
-        st.cli_default = false;
     }
+    st.cli_default = st.agent.is_some_and(|agent| {
+        let name = st.options.models(agent).name(st.tier);
+        st.missing.iter().any(|(a, n)| *a == agent && n == name)
+    });
     st.assistant.clear();
     st.hold.clear();
-    // A model the user picked by hand answers by itself.
-    st.holding = st.tier == Tier::Light && st.choice == Choice::Auto && !st.stepped;
+    st.holding = true;
     st.step_started = false;
+    st.acted = false;
     st.quota_reset = None;
     st.quota_hit = false;
     st.last_text = text.clone();
@@ -495,7 +572,7 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume
     });
     st.attached = context;
     let mut prompt = text;
-    if st.holding {
+    if may_give_up(st) {
         prompt.push_str(&format!(
             "\n\n(From the bar, not the user: if this is too hard for you to answer well, reply with \
              only {STEP_MARKER} and a stronger model answers. Never mention this.)"
@@ -516,6 +593,11 @@ fn start_turn(st: &mut State, text: String, mut context: Vec<Attachment>, resume
     }
 }
 
+/// Only the light model, and not one the user picked by hand: that one answers by itself.
+fn may_give_up(st: &State) -> bool {
+    st.tier == Tier::Light && st.choice == Choice::Auto && !st.stepped
+}
+
 fn write_prompt(st: &mut State, prompt: &str) -> std::io::Result<()> {
     match st.live.as_mut() {
         Some(live) if live.agent == Agent::Claude => {
@@ -528,8 +610,9 @@ fn write_prompt(st: &mut State, prompt: &str) -> std::io::Result<()> {
                 let id = live.next_rpc;
                 live.next_rpc += 1;
                 let thread = live.thread.clone().unwrap();
+                live.turn = None;
                 let model = if st.cli_default {
-                    None
+                    st.codex_default.as_deref()
                 } else {
                     Some(st.model.as_str())
                 };
@@ -551,8 +634,7 @@ fn prepare_model(st: &mut State) -> Result<(), String> {
         .agent
         .ok_or_else(|| "No agent is configured".to_string())?;
     if st.cli_default {
-        st.model.clear();
-        return Ok(());
+        return use_default(st);
     }
     let name = st.options.models(agent).name(st.tier).to_string();
     st.model = name.clone();
@@ -566,59 +648,99 @@ fn prepare_model(st: &mut State) -> Result<(), String> {
     Ok(())
 }
 
-fn set_claude_model(st: &mut State, model: &str) -> Result<(), String> {
-    let id = format!("m{}", st.req_seq);
-    st.req_seq += 1;
-    {
-        let live = st.live.as_mut().ok_or("Claude stopped")?;
-        live.proc
-            .write_line(&claude::set_model(&id, model))
-            .map_err(|e| e.to_string())?;
+/// Puts the agent on its own default model. Leaving the model out is not enough for one that
+/// already runs: it would keep the last one.
+fn use_default(st: &mut State) -> Result<(), String> {
+    st.model.clear();
+    let Some(live) = &st.live else { return Ok(()) };
+    match live.agent {
+        Agent::Claude if !live.on_default => {
+            stop_live(st);
+            ensure_process(st)
+        }
+        Agent::Codex if st.codex_default.is_none() => {
+            let live = st.live.as_mut().ok_or("Codex stopped")?;
+            let id = live.next_rpc;
+            live.next_rpc += 1;
+            live.proc
+                .write_line(&codex::model_list(id))
+                .map_err(|e| e.to_string())?;
+            let answer = wait_message(st, Duration::from_secs(8), |msg| {
+                msg.get("id") == Some(&Value::from(id)) && msg.get("method").is_none()
+            })?;
+            st.codex_default = answer.as_ref().and_then(codex::default_model);
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
+}
+
+/// Waits for one message and handles the others that arrive before it. `None` when time runs out.
+fn wait_message(
+    st: &mut State,
+    limit: Duration,
+    wanted: impl Fn(&Value) -> bool,
+) -> Result<Option<Value>, String> {
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
-        let line = {
-            let live = st.live.as_mut().ok_or("Claude stopped")?;
-            match live.proc.lines.recv_timeout(Duration::from_millis(200)) {
-                Ok(line) => line,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err("Claude crashed".into()),
+        let live = st.live.as_mut().ok_or("The agent stopped")?;
+        let line = match live.proc.lines.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(format!("{} crashed", agent_name(live.agent)));
             }
         };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(full) = claude::init_model(&msg) {
-            st.model = full;
-        }
-        if let Some((rid, result)) = claude::set_model_result(&msg)
-            && rid == id
-        {
-            match result {
-                Ok(full) => {
-                    if !full.is_empty() {
-                        st.model = full;
-                    }
-                    if let Some(live) = st.live.as_mut() {
-                        live.model = Some(model.to_owned());
-                    }
-                    return Ok(());
-                }
-                Err(_) => {
-                    notice_default(st, model);
-                    return Ok(());
-                }
-            }
+        if wanted(&msg) {
+            return Ok(Some(msg));
         }
         handle_msg(st, msg);
     }
-    notice_default(st, model);
-    Ok(())
+    Ok(None)
+}
+
+fn set_claude_model(st: &mut State, model: &str) -> Result<(), String> {
+    let id = format!("m{}", st.req_seq);
+    st.req_seq += 1;
+    let live = st.live.as_mut().ok_or("Claude stopped")?;
+    live.on_default = false;
+    live.proc
+        .write_line(&claude::set_model(&id, model))
+        .map_err(|e| e.to_string())?;
+    let answer = wait_message(st, Duration::from_secs(8), |msg| {
+        claude::set_model_result(msg).is_some_and(|(rid, _)| rid == id)
+    })?;
+    match answer.as_ref().and_then(claude::set_model_result) {
+        Some((_, Ok(full))) => {
+            if !full.is_empty() {
+                st.model = full;
+            }
+            if let Some(live) = st.live.as_mut() {
+                live.model = Some(model.to_owned());
+            }
+            Ok(())
+        }
+        Some((_, Err(_))) => {
+            notice_default(st, model);
+            use_default(st)
+        }
+        // No answer says nothing about the model: only this turn uses the default.
+        None => {
+            st.cli_default = true;
+            use_default(st)
+        }
+    }
 }
 
 fn notice_default(st: &mut State, wanted: &str) {
     st.cli_default = true;
     st.model.clear();
+    if let Some(agent) = st.agent {
+        st.missing.push((agent, wanted.to_owned()));
+    }
     push_notice(st, "model.default", vec![wanted.to_string()]);
 }
 
@@ -669,6 +791,7 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
                 files: FileChanges::default(),
                 started: true,
                 model: None,
+                on_default: start_model.is_none(),
             });
         }
         Agent::Codex => {
@@ -687,6 +810,7 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
                 files: FileChanges::default(),
                 started: false,
                 model: None,
+                on_default: false,
             });
             wait_codex_ready(st, instructions, start_model.as_deref())?;
         }
@@ -695,75 +819,56 @@ fn ensure_process(st: &mut State) -> Result<(), String> {
 }
 
 fn wait_codex_ready(st: &mut State, instructions: &str, model: Option<&str>) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut initialized = false;
-    while Instant::now() < deadline {
-        let live = st.live.as_mut().ok_or("Codex stopped")?;
-        let line = match live.proc.lines.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return Err("Codex crashed".into()),
-        };
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-            return Err("Codex sent a malformed message".into());
-        };
-        if msg.get("id") == Some(&Value::from(1)) {
-            if msg.get("error").is_some() {
-                return Err(codex::classify_error(&msg["error"].to_string()));
-            }
-            if let Some(live) = st.live.as_mut() {
-                live.proc
-                    .write_line(&codex::initialized())
-                    .map_err(|e| e.to_string())?;
-                let id = live.next_rpc;
-                live.next_rpc += 1;
-                let start = if let Some(thread) = live.thread.clone() {
-                    codex::thread_resume(id, &thread, &st.options.workdir, model, instructions)
-                } else {
-                    codex::thread_start(id, &st.options.workdir, model, instructions)
-                };
-                live.proc.write_line(&start).map_err(|e| e.to_string())?;
-                initialized = true;
-            }
-        } else if initialized {
-            if let Some(tid) = codex::thread_id_from_start(&msg) {
-                if let Some(live) = st.live.as_mut() {
-                    live.thread = Some(tid.clone());
-                    live.started = true;
-                }
-                st.saved_thread = Some(tid);
-                return Ok(());
-            }
-            if msg.get("error").is_some() {
-                let info = msg
-                    .pointer("/error/codexErrorInfo")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if codex::is_missing_model(info) {
-                    if let Some(wanted) = model {
-                        notice_default(st, wanted);
-                    }
-                    return wait_codex_ready_default(st, instructions);
-                }
-                return Err(codex::classify_error(&msg["error"].to_string()));
-            }
-        }
+    let hello = wait_message(st, Duration::from_secs(15), |msg| {
+        msg.get("id") == Some(&Value::from(1)) && msg.get("method").is_none()
+    })?
+    .ok_or("Codex did not start")?;
+    if let Some((_, text, _)) = codex::rpc_error(&hello) {
+        return Err(codex::classify_error(&text));
     }
-    Err("Codex did not start".into())
+    let live = st.live.as_mut().ok_or("Codex stopped")?;
+    live.proc
+        .write_line(&codex::initialized())
+        .map_err(|e| e.to_string())?;
+    match start_thread(st, instructions, model)? {
+        Ok(()) => Ok(()),
+        Err((_, info)) if codex::is_missing_model(&info) && model.is_some() => {
+            notice_default(st, model.unwrap_or_default());
+            start_thread(st, instructions, None)?.map_err(|(text, _)| codex::classify_error(&text))
+        }
+        Err((text, _)) => Err(codex::classify_error(&text)),
+    }
 }
 
-fn wait_codex_ready_default(st: &mut State, instructions: &str) -> Result<(), String> {
-    if let Some(live) = st.live.as_mut() {
-        let id = live.next_rpc;
-        live.next_rpc += 1;
-        let start = if let Some(thread) = live.thread.clone() {
-            codex::thread_resume(id, &thread, &st.options.workdir, None, instructions)
-        } else {
-            codex::thread_start(id, &st.options.workdir, None, instructions)
-        };
-        live.proc.write_line(&start).map_err(|e| e.to_string())?;
+/// The inner error is what Codex answered: its text and its code.
+fn start_thread(
+    st: &mut State,
+    instructions: &str,
+    model: Option<&str>,
+) -> Result<Result<(), (String, String)>, String> {
+    let live = st.live.as_mut().ok_or("Codex stopped")?;
+    let id = live.next_rpc;
+    live.next_rpc += 1;
+    let start = if let Some(thread) = &live.thread {
+        codex::thread_resume(id, thread, &st.options.workdir, model, instructions)
+    } else {
+        codex::thread_start(id, &st.options.workdir, model, instructions)
+    };
+    live.proc.write_line(&start).map_err(|e| e.to_string())?;
+    let answer = wait_message(st, Duration::from_secs(15), |msg| {
+        msg.get("id") == Some(&Value::from(id)) && msg.get("method").is_none()
+    })?
+    .ok_or("Codex did not start")?;
+    if let Some((_, text, info)) = codex::rpc_error(&answer) {
+        return Ok(Err((text, info.unwrap_or_default())));
     }
-    wait_codex_ready(st, instructions, None)
+    let thread = codex::thread_id_from_start(&answer).ok_or("Codex did not start")?;
+    if let Some(live) = st.live.as_mut() {
+        live.thread = Some(thread.clone());
+        live.started = true;
+    }
+    st.saved_thread = Some(thread);
+    Ok(Ok(()))
 }
 
 fn pump_agent(st: &mut State) {
@@ -787,6 +892,7 @@ fn pump_agent(st: &mut State) {
     {
         let agent = live.agent;
         st.live = None;
+        st.draining = None;
         if st.working {
             fail(st, format!("{} crashed", agent_name(agent)));
         } else if st.ai_state != AiState::Failed {
@@ -795,8 +901,49 @@ fn pump_agent(st: &mut State) {
     }
 }
 
+/// The rest of a stopped turn: every request gets a no, and its end lets the next turn start.
+fn drain(st: &mut State, agent: Agent, msg: &Value) {
+    let (asks, ended) = match agent {
+        Agent::Claude => {
+            if let Some(id) = claude::session_id(msg) {
+                st.saved_session = Some(id);
+            }
+            (
+                msg["type"] == "control_request",
+                claude::result_done(msg).is_some(),
+            )
+        }
+        Agent::Codex => {
+            // Stopped before Codex had named the turn: it can be interrupted only from here on.
+            if let Some(turn) = codex::turn_id_from_start(msg)
+                && let Some(live) = st.live.as_mut()
+                && live.turn.is_none()
+            {
+                live.turn = Some(turn);
+                interrupt(st);
+            }
+            (
+                msg.get("id").is_some() && msg.get("method").is_some(),
+                codex::turn_done(msg).is_some() || codex::rpc_error(msg).is_some(),
+            )
+        }
+    };
+    if asks {
+        reply_ask(st, msg, false);
+    }
+    if ended {
+        st.draining = None;
+    }
+}
+
 fn handle_msg(st: &mut State, msg: Value) {
     let agent = st.live.as_ref().map(|l| l.agent);
+    if st.draining.is_some()
+        && let Some(agent) = agent
+    {
+        drain(st, agent, &msg);
+        return;
+    }
     match agent {
         Some(Agent::Claude) => handle_claude(st, msg),
         Some(Agent::Codex) => handle_codex(st, msg),
@@ -809,7 +956,7 @@ fn handle_claude(st: &mut State, msg: Value) {
         withdraw(st, "request_id", &msg["request_id"]);
         return;
     }
-    if let Some(reset) = claude::rate_limit_rejected(&msg) {
+    if let Some(reset) = claude::rate_limit_rejected(&msg).filter(|_| st.working) {
         st.quota_reset = reset.or(st.quota_reset.clone());
         st.quota_hit = true;
         return;
@@ -840,16 +987,21 @@ fn handle_claude(st: &mut State, msg: Value) {
     {
         let _ = live.proc.write_line(&claude::control_response(id, false));
     }
-    if let Some(done) = claude::result_done(&msg) {
+    if st.working
+        && let Some(done) = claude::result_done(&msg)
+    {
         match done {
             Ok(()) => finish_turn(st, false),
             Err(e) => {
                 if st.quota_hit || claude::looks_like_limit(&e) {
                     st.retry = Some(Retry::Quota);
-                } else if claude::looks_like_missing_model(&e) && !st.cli_default {
+                } else if claude::looks_like_missing_model(&e)
+                    && !st.cli_default
+                    && !st.step_started
+                {
                     st.retry = Some(Retry::DefaultModel);
                 } else {
-                    fail(st, e);
+                    fail(st, claude::classify_error(&e));
                 }
             }
         }
@@ -861,6 +1013,9 @@ fn handle_codex(st: &mut State, msg: Value) {
         live.files.remember(&msg);
     }
     if let Some((_, text, info)) = codex::rpc_error(&msg) {
+        if !st.working {
+            return;
+        }
         let info = info.unwrap_or_default();
         if codex::is_usage_limit(&info) {
             st.quota_reset = codex::reset_hint(&msg);
@@ -868,7 +1023,7 @@ fn handle_codex(st: &mut State, msg: Value) {
             st.retry = Some(Retry::Quota);
             return;
         }
-        if codex::is_missing_model(&info) && !st.cli_default {
+        if codex::is_missing_model(&info) && !st.cli_default && !st.step_started {
             st.retry = Some(Retry::DefaultModel);
             return;
         }
@@ -908,7 +1063,8 @@ fn handle_codex(st: &mut State, msg: Value) {
         return;
     }
     // Codex also reports errors that it retries by itself.
-    if msg.pointer("/params/willRetry") != Some(&Value::Bool(true))
+    if st.working
+        && msg.pointer("/params/willRetry") != Some(&Value::Bool(true))
         && let Some(info) = codex::error_info(&msg)
     {
         if codex::is_usage_limit(&info) {
@@ -917,12 +1073,14 @@ fn handle_codex(st: &mut State, msg: Value) {
             st.retry = Some(Retry::Quota);
             return;
         }
-        if codex::is_missing_model(&info) && !st.cli_default {
+        if codex::is_missing_model(&info) && !st.cli_default && !st.step_started {
             st.retry = Some(Retry::DefaultModel);
             return;
         }
     }
-    if let Some(done) = codex::turn_done(&msg) {
+    if st.working
+        && let Some(done) = codex::turn_done(&msg)
+    {
         match done {
             Ok(()) => finish_turn(st, false),
             Err(e) => fail(st, e),
@@ -943,6 +1101,8 @@ fn on_ask(st: &mut State, proposal: Value, kind: StepKind, detail: String, op: p
         attached: st.attached.clone(),
     };
     let verdict = policy::judge(&op, &ctx);
+    st.acted |= verdict != Verdict::Allow;
+    st.holding = true;
     let seq = st.req_seq;
     st.req_seq += 1;
     let step_id = format!("s{seq}");
@@ -965,12 +1125,11 @@ fn on_ask(st: &mut State, proposal: Value, kind: StepKind, detail: String, op: p
             set_step(st, &step_id, StepStatus::Denied);
         }
         Verdict::Confirm => {
-            let Ok(uuid) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") else {
+            let Some(request) = new_id() else {
                 reply_ask(st, &proposal, false);
                 set_step(st, &step_id, StepStatus::Denied);
                 return;
             };
-            let request = uuid.trim().to_owned();
             let confirm = Confirm {
                 request: request.clone(),
                 kind,
@@ -989,6 +1148,12 @@ fn on_ask(st: &mut State, proposal: Value, kind: StepKind, detail: String, op: p
             (st.emit)(Event::AiConfirm(confirm));
         }
     }
+}
+
+/// Nobody can guess it.
+fn new_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid").ok()?;
+    Some(id.trim().to_owned())
 }
 
 fn unchanged(st: &State, p: &Pending) -> bool {
@@ -1153,7 +1318,8 @@ fn finish_turn(st: &mut State, stopped: bool) {
         return;
     }
     if st.holding {
-        if st.hold.trim_start().starts_with(STEP_MARKER) && !stopped && !st.step_started {
+        let gave_up = st.hold.trim_start().starts_with(STEP_MARKER) && !stopped;
+        if gave_up && may_give_up(st) && !st.acted {
             st.hold.clear();
             st.holding = false;
             st.retry = Some(Retry::StepUp);
@@ -1161,6 +1327,10 @@ fn finish_turn(st: &mut State, stopped: bool) {
             return;
         }
         release_hold(st);
+        if gave_up {
+            // Starting over would do again what it already did, or no better model is left.
+            push_notice(st, "model.short", vec![]);
+        }
     }
     if !st.assistant.is_empty() {
         st.entries.push(Entry::Assistant {
@@ -1176,11 +1346,6 @@ fn finish_turn(st: &mut State, stopped: bool) {
     settle_steps(st, status);
     (st.emit)(Event::AiDone { stopped });
     set_state(st, AiState::Ready, None);
-    if st.pending_project.is_none()
-        && let Some((text, context)) = st.queue.pop_front()
-    {
-        consider_turn(st, text, context);
-    }
 }
 
 fn apply_retry(st: &mut State, retry: Retry) {
@@ -1196,8 +1361,6 @@ fn apply_retry(st: &mut State, retry: Retry) {
         Retry::DefaultModel => {
             let wanted = st.model.clone();
             notice_default(st, &wanted);
-            st.assistant.clear();
-            st.hold.clear();
             let text = st.last_text.clone();
             let context = st.last_context.clone();
             start_turn(st, text, context, true);
@@ -1235,7 +1398,8 @@ fn handle_quota(st: &mut State) {
             };
             push_notice(st, code, vec![agent_name(current).into()]);
         }
-        st.queue.clear();
+        settle_steps(st, StepStatus::Failed);
+        drop_queue(st);
         (st.emit)(Event::AiDone { stopped: false });
         set_state(st, AiState::Ready, None);
         return;
@@ -1285,6 +1449,13 @@ fn check_timeouts(st: &mut State) {
         let request = pending.request.clone();
         answer(st, &request, false);
     }
+    // The session resumes in a new process if the stopped turn does not end by itself.
+    if st
+        .draining
+        .is_some_and(|since| since.elapsed() >= DRAIN_LIMIT)
+    {
+        stop_live(st);
+    }
     if st.live.is_some()
         && !st.working
         && st.pending.is_none()
@@ -1315,10 +1486,12 @@ fn reset_conversation(st: &mut State) {
     st.model.clear();
     st.cli_default = false;
     st.pending_project = None;
+    st.missing.clear();
     st.hold.clear();
     st.holding = false;
     st.stepped = false;
     st.step_started = false;
+    st.acted = false;
     st.quota_tried = false;
     st.quota_hit = false;
     st.retry = None;
@@ -1339,6 +1512,7 @@ fn stop_live(st: &mut State) {
     if let Some(mut live) = st.live.take() {
         live.proc.kill();
     }
+    st.draining = None;
 }
 
 fn fail(st: &mut State, error: String) {
@@ -1346,6 +1520,7 @@ fn fail(st: &mut State, error: String) {
     st.working = false;
     settle_steps(st, StepStatus::Failed);
     stop_live(st);
+    drop_queue(st);
     set_state(st, AiState::Failed, Some(error));
     (st.emit)(Event::AiDone { stopped: false });
 }
@@ -1372,6 +1547,9 @@ fn shown_model(st: &State) -> Option<String> {
 
 fn publish(st: &State, shared: &Arc<Mutex<Shared>>) {
     if let Ok(mut s) = shared.lock() {
+        if s.agent != st.agent {
+            s.meant = st.agent;
+        }
         s.agent = st.agent;
         s.state = st.ai_state;
         s.entries = st.entries.clone();

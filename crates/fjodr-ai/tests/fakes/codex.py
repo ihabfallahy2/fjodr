@@ -84,6 +84,18 @@ def main():
             reply = dict(rows[1])
             reply["id"] = msg.get("id")
             emit(reply)
+        elif method == "model/list":
+            emit(
+                {
+                    "id": msg.get("id"),
+                    "result": {
+                        "data": [
+                            {"id": "a", "model": "other", "isDefault": False},
+                            {"id": "b", "model": "the-default", "isDefault": True},
+                        ]
+                    },
+                }
+            )
         elif method == "turn/start":
             params = msg.get("params") or {}
             log_model(
@@ -97,6 +109,25 @@ def main():
                         "error": {
                             "message": "model not found",
                             "codexErrorInfo": "modelNotFound",
+                        },
+                    }
+                )
+                continue
+            if prompt.startswith("STEP_THEN_MISSING"):
+                emit({"id": msg.get("id"), "result": {"turn": {"id": "turn-1"}}})
+                for row in rows[3:]:
+                    emit(row)
+                    if row.get("method") == "item/commandExecution/requestApproval":
+                        break
+                emit(
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "turn": {
+                                "id": "turn-1",
+                                "status": "failed",
+                                "error": {"message": "gone", "codexErrorInfo": "modelNotFound"},
+                            }
                         },
                     }
                 )

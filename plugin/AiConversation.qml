@@ -51,6 +51,11 @@ Item {
     return name
   }
 
+  // For text that comes back by itself: what the user has written meanwhile stays.
+  function restoreDraft(text) {
+    if (!aiInput.text.trim()) setDraftText(text)
+  }
+
   function setDraftText(text) {
     aiInput.text = text
     aiInput.cursorPosition = aiInput.length
@@ -436,11 +441,12 @@ Item {
         id: stepLabel
         width: Math.max(0, parent.width - stepKindText.implicitWidth - stepStatusText.implicitWidth - Style.spacing.sm * 3 - Style.space(14))
         textFormat: Text.PlainText
-        text: itemDetail
+        text: Logic.stepLine(itemDetail)
         color: root.secondaryText
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
-        elide: Text.ElideMiddle
+        elide: Text.ElideRight
+        maximumLineCount: 1
         anchors.verticalCenter: parent.verticalCenter
       }
 

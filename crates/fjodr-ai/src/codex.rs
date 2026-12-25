@@ -159,6 +159,19 @@ pub fn turn_start(
     json!({"id": id, "method": "turn/start", "params": params}).to_string()
 }
 
+pub fn model_list(id: u64) -> String {
+    json!({"id": id, "method": "model/list", "params": {}}).to_string()
+}
+
+pub fn default_model(msg: &Value) -> Option<String> {
+    msg.pointer("/result/data")?
+        .as_array()?
+        .iter()
+        .find(|m| m["isDefault"] == true)?["model"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 pub fn turn_interrupt(id: u64, thread_id: &str, turn_id: &str) -> String {
     json!({
         "id": id,

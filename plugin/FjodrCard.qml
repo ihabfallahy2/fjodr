@@ -63,13 +63,14 @@ BorderSurface {
   property bool aiOpenedOnService: false
   property string currentModel: ""
   property string modelChoice: "auto"
-  property string pendingProject: ""
+  // { request, text } of a project question that waits for the user.
+  property var pendingProject: null
 
   readonly property var activeConfirm: pendingConfirms.length > 0 ? pendingConfirms[0] : null
   readonly property bool modelFixed: modelChoice === "fixed"
   // When the last question or answer happened. 0 for a conversation from an earlier shell.
   property double lastAiActivity: 0
-  readonly property bool hasUnfinishedAi: aiState === "working" || aiState === "waiting" || aiState === "starting" || pendingConfirms.length > 0 || pendingProject !== ""
+  readonly property bool hasUnfinishedAi: aiState === "working" || aiState === "waiting" || aiState === "starting" || pendingConfirms.length > 0 || pendingProject !== null
 
   width: root.maxCardWidth
   height: Math.min(
@@ -294,7 +295,7 @@ BorderSurface {
     deltaFlushTimer.stop()
     aiEntriesModel.clear()
     root.pendingConfirms = []
-    root.pendingProject = ""
+    root.pendingProject = null
     root.aiError = ""
     root.modelChoice = "auto"
     root.currentModel = ""
@@ -309,7 +310,7 @@ BorderSurface {
   }
 
   function applyRouting(ev) {
-    if (ev.model) root.currentModel = ev.model
+    root.currentModel = ev.model || ""
     if (ev.choice) root.modelChoice = ev.choice
   }
 
@@ -325,14 +326,13 @@ BorderSurface {
 
   function answerProject(answer) {
     if (!root.pendingProject) return
-    var text = root.pendingProject
-    if (!root.sendJson({ op: "ai.project", answer: answer })) return
-    root.pendingProject = ""
-    if (answer === "here") {
-      root.lastAiActivity = Date.now()
-      root.pushAiEntry("user", "", "", "", "", text)
-    } else if (answer === "back") {
-      aiConv.setDraftText(text)
+    var project = root.pendingProject
+    if (!root.sendJson({ op: "ai.project", request: project.request, answer: answer })) return
+    root.pendingProject = null
+    root.lastAiActivity = Date.now()
+    if (answer === "back") {
+      root.removeUserEntry(project.text)
+      aiConv.restoreDraft(project.text)
     }
     Qt.callLater(function() { aiConv.focusInput() })
   }
@@ -361,6 +361,7 @@ BorderSurface {
 
     Qt.callLater(function() {
       if (root.activeConfirm) confirmPanel.restartGuard()
+      else if (root.pendingProject) projectPanel.restartGuard()
       else aiConv.focusInput()
     })
   }
@@ -392,6 +393,17 @@ BorderSurface {
     })
   }
 
+  // Takes back the newest message with this text: others may have been sent after it.
+  function removeUserEntry(text) {
+    for (var i = aiEntriesModel.count - 1; i >= 0; i--) {
+      var row = aiEntriesModel.get(i)
+      if (row.entryType === "user" && row.text === text) {
+        aiEntriesModel.remove(i)
+        return
+      }
+    }
+  }
+
   function sendAiMessage(text) {
     var clean = String(text || "").replace(/^\s+|\s+$/g, "")
     if (!clean) return
@@ -416,6 +428,8 @@ BorderSurface {
     root.currentAgent = nextAgent
     aiEntriesModel.clear()
     root.pendingConfirms = []
+    root.pendingProject = null
+    root.currentModel = ""
     root.aiError = ""
     root.aiOpenedOnService = true
     sendJson({ op: "ai.open", agent: nextAgent })
@@ -470,7 +484,7 @@ BorderSurface {
       // If there is one, its snapshot comes right after this message.
       root.pendingAiDelta = ""
       root.pendingConfirms = []
-      root.pendingProject = ""
+      root.pendingProject = null
       root.aiState = "idle"
       root.aiError = ""
       root.currentModel = ""
@@ -523,8 +537,9 @@ BorderSurface {
         else root.pushAiEntry(en.type, "", "", "", "", en.text)
       }
       root.pendingConfirms = ev.pending
-      root.pendingProject = ev.project || ""
-      if (root.pendingProject) aiConv.setDraftText(root.pendingProject)
+      root.pendingProject = ev.project
+      // The question is about a message the conversation does not have yet.
+      if (ev.project) root.pushAiEntry("user", "", "", "", "", ev.project.text)
       root.aiOpenedOnService = true
       if (root.opened && root.mode === "ai" && root.pendingProject) {
         Qt.callLater(function() { projectPanel.restartGuard() })
@@ -558,12 +573,7 @@ BorderSurface {
       root.showNotice(ev.code, ev.values)
     } else if (ev.ev === "ai.project") {
       root.flushAiDelta()
-      // The service did not take the message: drop the optimistic user row and keep the text.
-      if (aiEntriesModel.count > 0 && aiEntriesModel.get(aiEntriesModel.count - 1).entryType === "user") {
-        aiEntriesModel.remove(aiEntriesModel.count - 1)
-      }
-      root.pendingProject = ev.text
-      aiConv.setDraftText(ev.text)
+      root.pendingProject = { request: ev.request, text: ev.text }
       if (root.opened && root.mode === "ai") {
         Qt.callLater(function() { projectPanel.restartGuard() })
       }
@@ -1081,7 +1091,7 @@ BorderSurface {
       agents: root.agents
       attachedFile: root.attachedFile
       hasConfirmation: root.activeConfirm !== null
-      hasProject: root.pendingProject !== ""
+      hasProject: root.pendingProject !== null
       currentModel: root.currentModel
       modelChoice: root.modelChoice
       modelFixed: root.modelFixed
@@ -1092,7 +1102,10 @@ BorderSurface {
       fontFamily: root.fontFamily
 
       onSendRequested: function(text) { root.sendAiMessage(text) }
-      onStopRequested: { root.sendJson({ op: "ai.stop" }) }
+      onStopRequested: {
+        root.pendingProject = null
+        root.sendJson({ op: "ai.stop" })
+      }
       onNewConversationRequested: {
         root.attachedFile = null
         root.newConversation()
@@ -1108,9 +1121,9 @@ BorderSurface {
 
     ProjectPanel {
       id: projectPanel
-      visible: root.mode === "ai" && root.pendingProject !== "" && root.activeConfirm === null
+      visible: root.mode === "ai" && root.pendingProject !== null && root.activeConfirm === null
       width: parent.width
-      projectText: root.pendingProject
+      projectText: root.pendingProject ? root.pendingProject.text : ""
       strings: strings
       foreground: root.foreground
       accent: root.accent

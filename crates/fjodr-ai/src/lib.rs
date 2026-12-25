@@ -86,9 +86,10 @@ impl Conversation {
             h.choose(choice);
         }
     }
-    pub fn project(&self, answer: ProjectAnswer) {
+    /// Only the question that is on screen can be answered.
+    pub fn project(&self, request: &str, answer: ProjectAnswer) {
         if let Ok(h) = self.handle.lock() {
-            h.project(answer);
+            h.project(request.to_string(), answer);
         }
     }
     /// `Event::AiSnapshot`, or `None` without a conversation.

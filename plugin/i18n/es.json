@@ -85,6 +85,8 @@
   "notice.quota.limit": "%1 se ha quedado sin cuota.",
   "notice.quota.both": "Los dos agentes se han quedado sin cuota.",
   "notice.quota.both.reset": "Los dos agentes se han quedado sin cuota. Reinicio: %1.",
+  "notice.queue.unsent": "Sin enviar: %1",
+  "notice.model.short": "Este modelo no ha podido terminar. Elige uno más potente con Ctrl+M y pídelo otra vez.",
   "notice.project.opened": "Abierto en T3 Code.",
   "notice.project.failed": "No se pudo abrir T3 Code: %1"
 }

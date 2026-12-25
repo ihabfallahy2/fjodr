@@ -5,7 +5,7 @@ use crate::{
 use fjodr_proto::{Agent, Event, MAX_LINE, Request};
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -96,12 +96,15 @@ impl Peer {
         {
             return true;
         }
-        fs::read_link(format!("/proc/{}/exe", self.0)).is_ok_and(|p| {
-            matches!(
-                p.file_name().and_then(|n| n.to_str()),
-                Some("quickshell" | "qs")
-            )
-        })
+        let exe = format!("/proc/{}/exe", self.0);
+        // Anyone can name a program "quickshell". Only root can have installed this one.
+        fs::metadata(&exe).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+            && fs::read_link(exe).is_ok_and(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("quickshell" | "qs")
+                )
+            })
     }
     fn trusted(&self, agent: Option<u32>) -> bool {
         let (Some(unit), Some(peer)) = (cgroup(std::process::id()), cgroup(self.0)) else {
@@ -149,7 +152,7 @@ impl Backend for fjodr_ai::Conversation {
             Request::AiSend { text, .. } => self.send(text, paths),
             Request::AiDecide { request, allow } => self.decide(&request, allow),
             Request::AiChoose { choice } => self.choose(choice),
-            Request::AiProject { answer } => self.project(answer),
+            Request::AiProject { request, answer } => self.project(&request, answer),
             Request::AiStop => self.stop(),
             Request::AiNew => self.reset(),
             _ => unreachable!(),

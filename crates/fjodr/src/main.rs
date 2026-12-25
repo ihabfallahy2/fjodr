@@ -101,6 +101,9 @@ fn run() -> Result<(), String> {
                 )
                 .map_err(|e| format!("scan failed: {e}"))?;
             }
+            let slow = drives::slow_stat(Path::new(&root));
+            let full = Path::new(&segment).with_extension("full");
+            let reuse = slow && drives::recent(&full, drives::FULL_READ);
             let stats = fjodr_index::scan_mode(
                 Path::new(&root),
                 Path::new(&segment),
@@ -108,10 +111,13 @@ fn run() -> Result<(), String> {
                 fjodr_index::ScanMode {
                     names_only: false,
                     rotational,
-                    reuse: drives::slow_stat(Path::new(&root)),
+                    reuse,
                 },
             )
             .map_err(|e| format!("scan failed: {e}"))?;
+            if slow && !reuse {
+                std::fs::write(full, b"").map_err(|e| format!("scan failed: {e}"))?;
+            }
             println!("{} entries, {} skipped", stats.entries, stats.skipped);
         }
         Some(command) => return Err(format!("unknown command: {command}")),
