@@ -245,6 +245,9 @@ function stepLine(detail) {
   var lines = String(detail || "").slice(0, 2000).split("\n").map(function(l) { return l.trim() })
   lines = lines.filter(function(l) { return l.length > 0 })
   if (lines.length > 1) lines.shift()
+  // The path says more about a written file than its text does.
+  var path = lines.filter(function(l) { return /^(file_path|notebook_path): /.test(l) })
+  if (path.length === 1) lines = path
   if (lines.length > 0) lines[0] = lines[0].replace(/^(command|file_path|notebook_path|pattern|url|query): /, "")
   return lines.join(" · ").slice(0, 300)
 }

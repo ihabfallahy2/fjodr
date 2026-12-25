@@ -91,7 +91,8 @@ the computer was busy with other work:
 
 The service uses 10 to 40 MB of memory, most of it to notice changes in every folder, and no
 processor time while nothing changes. The first scan took 21 seconds for the system and home
-folders and about 9 minutes for everything, on slow NTFS drives.
+folders and about 9 minutes for everything, on slow NTFS drives. A large exFAT drive is the slow
+case: 740,000 files took 10 minutes the first time and 2 minutes on later scans.
 
 ## Uninstall
 

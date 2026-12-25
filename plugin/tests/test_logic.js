@@ -230,6 +230,7 @@ assert.strictEqual(
   assert.strictEqual(L.parseServerEvent(JSON.stringify({ ev: "ai.project", text: "no request" })), null);
   assert.strictEqual(L.stepLine("Bash\ncommand: ls -l\ndescription: List"), "ls -l · description: List");
   assert.strictEqual(L.stepLine("rg -n x"), "rg -n x");
+  assert.strictEqual(L.stepLine("Write\ncontent:\n  hi\nfile_path: /a/b.txt"), "/a/b.txt");
   assert.ok(L.stepLine("Write\nfile_path: /a\ncontent: " + "x\n".repeat(5000)).length <= 300);
 
   assert.strictEqual(L.nextChoice("auto"), "light");
