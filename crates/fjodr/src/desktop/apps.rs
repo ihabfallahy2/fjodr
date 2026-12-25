@@ -1,10 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -38,12 +37,13 @@ fn fold(s: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-fn executable(name: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+pub(super) fn executable(name: impl AsRef<OsStr>) -> bool {
+    let name = name.as_ref();
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
     let good = |p: &Path| {
         fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
-    if name.contains('/') {
+    if name.as_bytes().contains(&b'/') {
         return good(Path::new(name));
     }
     env::var_os("PATH")
@@ -354,20 +354,7 @@ impl Apps {
     }
     pub fn launch(&self, id: &str) -> Result<(), String> {
         let app = self.apps.iter().find(|a| a.id == id).ok_or("unknown app")?;
-        let args = argv(app)?;
-        Command::new("systemd-run")
-            .args(["--user", "--quiet", "--collect", "--"])
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|mut child| {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            })
-            .map_err(|e| e.to_string())
+        super::launch(&argv(app)?, None)
     }
 }
 #[cfg(test)]

@@ -2,7 +2,7 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -89,11 +89,14 @@ fn conflict(key: &str, mask: u64) -> Result<bool, String> {
             && v.get("key")
                 .and_then(|v| v.as_str())
                 .is_some_and(|k| k.eq_ignore_ascii_case(key))
-            && !(v.get("dispatcher").and_then(|v| v.as_str()) == Some("global")
-                && v.get("arg").and_then(|v| v.as_str()) == Some("fjodr:toggle"))
+            // Hyprland does not report what a Lua bind does, only its description.
+            && v.get("description").and_then(|v| v.as_str()) != Some("fjodr")
     }))
 }
 fn atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Dotfiles are often links: write through them, and keep the file's mode.
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
     let parent = path.parent().ok_or("missing parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     if path.exists() {
@@ -109,7 +112,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(mode)
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -151,7 +154,7 @@ fn execute(args: &[String], home: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.to_string()),
     };
-    const LINE: &str = "dofile(os.getenv(\"HOME\") .. \"/.config/hypr/fjodr.lua\")";
+    const LINE: &str = "pcall(dofile, os.getenv(\"HOME\") .. \"/.config/hypr/fjodr.lua\")";
     let updated = if current.lines().any(|l| l.trim() == LINE) {
         None
     } else {
