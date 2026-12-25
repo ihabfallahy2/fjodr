@@ -3,11 +3,10 @@
 set -euo pipefail
 
 PURGE=0
-PREFIX=""
 
 usage() {
   cat <<'EOF'
-Usage: ./uninstall.sh [--purge] [--prefix DIR]
+Usage: ./uninstall.sh [--purge]
 EOF
 }
 
@@ -15,11 +14,6 @@ while (($#)); do
   case "$1" in
     --purge)
       PURGE=1
-      ;;
-    --prefix)
-      [[ $# -ge 2 ]] || { echo "uninstall.sh: --prefix requires a directory" >&2; exit 2; }
-      PREFIX=$2
-      shift
       ;;
     -h|--help)
       usage
@@ -34,25 +28,17 @@ while (($#)); do
   shift
 done
 
-for tool in systemctl omarchy awk realpath rm mktemp chmod mv cp; do
+for tool in systemctl omarchy awk realpath rm mktemp chmod mv head; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "uninstall.sh: required tool not found: $tool" >&2
     exit 1
   }
 done
 
-if [[ -n $PREFIX ]]; then
-  PREFIX=$(mkdir -p "$PREFIX" && CDPATH= cd -- "$PREFIX" && pwd)
-  LOCAL_ROOT=$PREFIX/.local
-  CONFIG_ROOT=$PREFIX/.config
-  STATE_ROOT=$PREFIX/.local/state
-  CACHE_ROOT=$PREFIX/.cache
-else
-  LOCAL_ROOT=$HOME/.local
-  CONFIG_ROOT=$HOME/.config
-  STATE_ROOT=$HOME/.local/state
-  CACHE_ROOT=$HOME/.cache
-fi
+LOCAL_ROOT=$HOME/.local
+CONFIG_ROOT=$HOME/.config
+STATE_ROOT=$HOME/.local/state
+CACHE_ROOT=$HOME/.cache
 
 BINARY=$LOCAL_ROOT/bin/fjodr
 UNIT=$CONFIG_ROOT/systemd/user/fjodr.service
@@ -61,6 +47,7 @@ HYPR=$CONFIG_ROOT/hypr
 SHORTCUT=$HYPR/fjodr.lua
 BINDINGS=$HYPR/bindings.lua
 LINE='pcall(dofile, os.getenv("HOME") .. "/.config/hypr/fjodr.lua")'
+MARK='-- Written by fjodr. Change it with: fjodr shortcut'
 
 # Takes our line out of the user's bindings, in place, also when the file is a link.
 remove_binding() {
@@ -82,8 +69,13 @@ omarchy plugin disable asirem.fjodr >/dev/null 2>&1 || true
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 rm -rf "$PLUGIN"
 
-rm -f "$SHORTCUT"
-remove_binding
+# A shortcut file without our first line was written by the user: it stays, and so does its line.
+if [[ -f $SHORTCUT && $(head -n 1 -- "$SHORTCUT") != "$MARK" ]]; then
+  echo "Kept $SHORTCUT: it was not written by fjodr."
+else
+  rm -f "$SHORTCUT"
+  remove_binding
+fi
 
 rm -f "$BINARY"
 

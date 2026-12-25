@@ -4,11 +4,10 @@ set -euo pipefail
 
 NO_SHORTCUT=0
 DRY_RUN=0
-PREFIX=""
 
 usage() {
   cat <<'EOF'
-Usage: ./install.sh [--no-shortcut] [--prefix DIR] [--dry-run]
+Usage: ./install.sh [--no-shortcut] [--dry-run]
 EOF
 }
 
@@ -16,11 +15,6 @@ while (($#)); do
   case "$1" in
     --no-shortcut)
       NO_SHORTCUT=1
-      ;;
-    --prefix)
-      [[ $# -ge 2 ]] || { echo "install.sh: --prefix requires a directory" >&2; exit 2; }
-      PREFIX=$2
-      shift
       ;;
     --dry-run)
       DRY_RUN=1
@@ -40,25 +34,15 @@ done
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-for tool in cargo systemctl omarchy install cp mv mktemp grep sed sleep; do
+for tool in cargo systemctl omarchy install cp mv mktemp grep awk realpath sleep; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "install.sh: required tool not found: $tool" >&2
     exit 1
   }
 done
 
-if [[ -n $PREFIX ]]; then
-  case $PREFIX in
-    /*) ;;
-    *) PREFIX=$PWD/$PREFIX ;;
-  esac
-  PREFIX=$(CDPATH= cd -- "$PREFIX" 2>/dev/null && pwd || printf '%s' "$PREFIX")
-  LOCAL_ROOT=$PREFIX/.local
-  CONFIG_ROOT=$PREFIX/.config
-else
-  LOCAL_ROOT=$HOME/.local
-  CONFIG_ROOT=$HOME/.config
-fi
+LOCAL_ROOT=$HOME/.local
+CONFIG_ROOT=$HOME/.config
 
 BINARY=$LOCAL_ROOT/bin/fjodr
 UNIT=$CONFIG_ROOT/systemd/user/fjodr.service
@@ -106,31 +90,23 @@ remove_binding() {
     mv -f "$tmp" "$file"
 }
 
+had() { [[ -e $1 || -L $1 ]]; }
+
 rollback() {
   set +e
   if ((ROLLBACK_PLUGIN_ENABLED)); then
     omarchy plugin disable asirem.fjodr >/dev/null 2>&1 || true
   fi
 
-  if [[ -e $BACKUP/binary/fjodr ]]; then
-    mkdir -p "$(dirname -- "$BINARY")"
-    cp -a "$BACKUP/binary/fjodr" "$BINARY"
-  else
-    rm -f "$BINARY"
-  fi
+  # The earlier files may be links, also ones that only resolve from their own folder.
+  rm -f "$BINARY"
+  if had "$BACKUP/binary/fjodr"; then cp -a "$BACKUP/binary/fjodr" "$BINARY"; fi
 
-  if [[ -e $BACKUP/unit/fjodr.service ]]; then
-    mkdir -p "$(dirname -- "$UNIT")"
-    cp -a "$BACKUP/unit/fjodr.service" "$UNIT"
-  else
-    rm -f "$UNIT"
-  fi
+  rm -f "$UNIT"
+  if had "$BACKUP/unit/fjodr.service"; then cp -a "$BACKUP/unit/fjodr.service" "$UNIT"; fi
 
   rm -rf "$PLUGIN"
-  if [[ -d $BACKUP/plugin/asirem.fjodr ]]; then
-    mkdir -p "$(dirname -- "$PLUGIN")"
-    cp -a "$BACKUP/plugin/asirem.fjodr" "$PLUGIN"
-  fi
+  if had "$BACKUP/plugin/asirem.fjodr"; then cp -a "$BACKUP/plugin/asirem.fjodr" "$PLUGIN"; fi
   omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 
   if ((SHORTCUT_ADDED)); then
@@ -151,9 +127,9 @@ rollback() {
 trap 'status=$?; if ((REPLACED)); then rollback; fi; rm -rf "$BACKUP" "$STAGING"; exit "$status"' EXIT
 
 mkdir -p "$BACKUP/binary" "$BACKUP/unit" "$BACKUP/plugin"
-if [[ -e $BINARY || -L $BINARY ]]; then cp -a "$BINARY" "$BACKUP/binary/fjodr"; fi
-if [[ -e $UNIT || -L $UNIT ]]; then cp -a "$UNIT" "$BACKUP/unit/fjodr.service"; fi
-if [[ -d $PLUGIN || -L $PLUGIN ]]; then cp -a "$PLUGIN" "$BACKUP/plugin/asirem.fjodr"; fi
+if had "$BINARY"; then cp -a "$BINARY" "$BACKUP/binary/fjodr"; fi
+if had "$UNIT"; then cp -a "$UNIT" "$BACKUP/unit/fjodr.service"; fi
+if had "$PLUGIN"; then cp -a "$PLUGIN" "$BACKUP/plugin/asirem.fjodr"; fi
 
 REPLACED=1
 
@@ -178,7 +154,7 @@ mv "$plugin_tmp" "$PLUGIN"
 echo "Installed binary, systemd unit, and plugin."
 
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
-if [[ ! -e $BACKUP/plugin/asirem.fjodr ]]; then ROLLBACK_PLUGIN_ENABLED=1; fi
+if ! had "$BACKUP/plugin/asirem.fjodr"; then ROLLBACK_PLUGIN_ENABLED=1; fi
 omarchy plugin enable asirem.fjodr
 
 systemctl --user daemon-reload
@@ -189,7 +165,7 @@ if ((NO_SHORTCUT)); then
   echo "Shortcut unchanged (--no-shortcut)."
 else
   shortcut_configured=0
-  if [[ -e $SHORTCUT ]]; then shortcut_configured=1; fi
+  if had "$SHORTCUT"; then shortcut_configured=1; fi
   if [[ -e $BINDINGS ]] && grep -Fqx "$LINE" "$BINDINGS"; then shortcut_configured=1; fi
   if ((shortcut_configured)); then
     echo "Shortcut unchanged: fjodr is already configured."

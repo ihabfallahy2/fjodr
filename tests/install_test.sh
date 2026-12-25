@@ -6,9 +6,8 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/fjodr-install-test.XXXXXX")
 FAKE_BIN=$TMP/bin
 HOME_TEST=$TMP/home
-PREFIX=$TMP/prefix
 RUNTIME=$TMP/runtime
-CONFIG=$PREFIX/.config
+CONFIG=$HOME_TEST/.config
 
 cleanup() {
   rm -rf "$TMP"
@@ -26,9 +25,9 @@ cat >"$FJODR_TEST_REPO/target/release/fjodr" <<'BIN'
 set -euo pipefail
 case "${1:-}" in
   shortcut)
-    dir=${FJODR_TEST_CONFIG:-$HOME/.config}/hypr
+    dir=$HOME/.config/hypr
     mkdir -p "$dir"
-    printf '%s\n' 'o.bind("ALT + SPACE", "fjodr", hl.dsp.global("fjodr:toggle"))' >"$dir/fjodr.lua"
+    printf '%s\n' '-- Written by fjodr. Change it with: fjodr shortcut' 'o.bind("ALT + SPACE", "fjodr", hl.dsp.global("fjodr:toggle"))' >"$dir/fjodr.lua"
     line='pcall(dofile, os.getenv("HOME") .. "/.config/hypr/fjodr.lua")'
     touch "$dir/bindings.lua"
     grep -Fqx "$line" "$dir/bindings.lua" || printf '%s\n' "$line" >>"$dir/bindings.lua"
@@ -83,7 +82,6 @@ export PATH="$FAKE_BIN:$PATH"
 export HOME=$HOME_TEST
 export XDG_RUNTIME_DIR=$RUNTIME
 export FJODR_TEST_REPO=$ROOT
-export FJODR_TEST_CONFIG=$CONFIG
 
 TARGET_BINARY=$ROOT/target/release/fjodr
 TARGET_BACKUP=$TMP/real-fjodr
@@ -111,49 +109,64 @@ bindings_untouched() {
   cmp "$TMP/bindings.expected" "$TMP/dotfiles/bindings.lua"
 }
 
+# A developer's relative links must survive a failed installation.
+mkdir -p "$CONFIG/omarchy/plugins" "$CONFIG/systemd/user" "$CONFIG/dev/plugin"
+touch "$CONFIG/dev/fjodr.service" "$CONFIG/dev/plugin/manifest.json"
+ln -s ../../dev/plugin "$CONFIG/omarchy/plugins/asirem.fjodr"
+ln -s ../../dev/fjodr.service "$CONFIG/systemd/user/fjodr.service"
+
 export FJODR_TEST_FAIL_STATUS=1
-if "$ROOT/install.sh" --prefix "$PREFIX" >/dev/null 2>&1; then
+if "$ROOT/install.sh" >/dev/null 2>&1; then
   echo "install_test.sh: expected a failure when the service does not answer" >&2
   exit 1
 fi
 unset FJODR_TEST_FAIL_STATUS
 bindings_untouched
-test ! -e "$PREFIX/.local/bin/fjodr"
+test ! -e "$HOME_TEST/.local/bin/fjodr"
 test ! -e "$CONFIG/hypr/fjodr.lua"
+test "$(readlink "$CONFIG/omarchy/plugins/asirem.fjodr")" = ../../dev/plugin
+test "$(readlink "$CONFIG/systemd/user/fjodr.service")" = ../../dev/fjodr.service
+test -f "$CONFIG/dev/plugin/manifest.json"
 
-"$ROOT/install.sh" --prefix "$PREFIX"
+"$ROOT/install.sh"
 
-test -x "$PREFIX/.local/bin/fjodr"
-test -f "$PREFIX/.config/systemd/user/fjodr.service"
+test -x "$HOME_TEST/.local/bin/fjodr"
+test -f "$HOME_TEST/.config/systemd/user/fjodr.service"
 test -f "$CONFIG/omarchy/plugins/asirem.fjodr/manifest.json"
 test ! -e "$CONFIG/omarchy/plugins/asirem.fjodr/tests"
 test -f "$CONFIG/hypr/fjodr.lua"
 grep -Fq 'pcall(dofile, os.getenv("HOME") .. "/.config/hypr/fjodr.lua")' "$CONFIG/hypr/bindings.lua"
 
-"$ROOT/install.sh" --prefix "$PREFIX"
-test -x "$PREFIX/.local/bin/fjodr"
+"$ROOT/install.sh"
+test -x "$HOME_TEST/.local/bin/fjodr"
 
-before_binary=$(sha256sum "$PREFIX/.local/bin/fjodr" | cut -d' ' -f1)
-before_unit=$(sha256sum "$PREFIX/.config/systemd/user/fjodr.service" | cut -d' ' -f1)
+before_binary=$(sha256sum "$HOME_TEST/.local/bin/fjodr" | cut -d' ' -f1)
+before_unit=$(sha256sum "$HOME_TEST/.config/systemd/user/fjodr.service" | cut -d' ' -f1)
 before_plugin=$(sha256sum "$CONFIG/omarchy/plugins/asirem.fjodr/manifest.json" | cut -d' ' -f1)
 
 export FJODR_TEST_FAIL_RESTART=1
-if "$ROOT/install.sh" --prefix "$PREFIX" >/dev/null 2>&1; then
+if "$ROOT/install.sh" >/dev/null 2>&1; then
   echo "install_test.sh: expected the injected restart failure" >&2
   exit 1
 fi
 unset FJODR_TEST_FAIL_RESTART
 
-test "$before_binary" = "$(sha256sum "$PREFIX/.local/bin/fjodr" | cut -d' ' -f1)"
-test "$before_unit" = "$(sha256sum "$PREFIX/.config/systemd/user/fjodr.service" | cut -d' ' -f1)"
+test "$before_binary" = "$(sha256sum "$HOME_TEST/.local/bin/fjodr" | cut -d' ' -f1)"
+test "$before_unit" = "$(sha256sum "$HOME_TEST/.config/systemd/user/fjodr.service" | cut -d' ' -f1)"
 test "$before_plugin" = "$(sha256sum "$CONFIG/omarchy/plugins/asirem.fjodr/manifest.json" | cut -d' ' -f1)"
 
-"$ROOT/uninstall.sh" --prefix "$PREFIX"
+"$ROOT/uninstall.sh"
 
-test ! -e "$PREFIX/.local/bin/fjodr"
-test ! -e "$PREFIX/.config/systemd/user/fjodr.service"
+test ! -e "$HOME_TEST/.local/bin/fjodr"
+test ! -e "$HOME_TEST/.config/systemd/user/fjodr.service"
 test ! -e "$CONFIG/omarchy/plugins/asirem.fjodr"
 test ! -e "$CONFIG/hypr/fjodr.lua"
+bindings_untouched
+
+# A shortcut file the user wrote is not ours to delete.
+printf '%s\n' '-- my own' >"$CONFIG/hypr/fjodr.lua"
+"$ROOT/uninstall.sh"
+grep -Fqx -- '-- my own' "$CONFIG/hypr/fjodr.lua"
 bindings_untouched
 
 echo "All fjodr install tests passed."

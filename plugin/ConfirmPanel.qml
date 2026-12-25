@@ -17,6 +17,8 @@ BorderSurface {
 
   property bool guardActive: true
   property bool scrolledToEnd: false
+  // False until the new text has its final size: layout steps in between say nothing about reading it.
+  property bool settled: false
   property int focusedButton: 0 // 0 = No, 1 = Yes
   property string answeredRequestId: ""
 
@@ -50,17 +52,18 @@ BorderSurface {
 
   function resetForConfirm() {
     answeredRequestId = ""
+    settled = false
     scrolledToEnd = false
+    detailFlick.contentY = 0
     restartGuard()
     Qt.callLater(function() {
       detailFlick.contentY = 0
-      checkScrolledToEnd()
       noBtn.forceActiveFocus()
     })
   }
 
   function checkScrolledToEnd() {
-    if (scrolledToEnd) return
+    if (scrolledToEnd || !settled) return
     if (unshowable) return
     if (detailFlick.contentHeight <= detailFlick.height + 2) {
       scrolledToEnd = true
@@ -91,7 +94,11 @@ BorderSurface {
     id: guardTimer
     interval: 500
     repeat: false
-    onTriggered: root.guardActive = false
+    onTriggered: {
+      root.guardActive = false
+      root.settled = true
+      root.checkScrolledToEnd()
+    }
   }
 
   Keys.priority: Keys.BeforeItem

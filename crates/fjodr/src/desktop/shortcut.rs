@@ -7,6 +7,10 @@ use std::{
     process::Command,
 };
 
+/// First line of the file fjodr owns. uninstall.sh looks for the same text.
+const MARK: &str = "-- Written by fjodr. Change it with: fjodr shortcut";
+const LINE: &str = "pcall(dofile, os.getenv(\"HOME\") .. \"/.config/hypr/fjodr.lua\")";
+
 fn keys(input: &str) -> Result<(String, String, u64), String> {
     let parts: Vec<_> = input.split('+').map(str::trim).collect();
     if parts.len() < 2 || parts.iter().any(|s| s.is_empty()) {
@@ -99,10 +103,6 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
     let parent = path.parent().ok_or("missing parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    if path.exists() {
-        let backup = PathBuf::from(format!("{}.bak", path.display()));
-        fs::copy(path, backup).map_err(|e| e.to_string())?;
-    }
     let tmp = parent.join(format!(
         ".fjodr-{}-{}.tmp",
         std::process::id(),
@@ -122,6 +122,30 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(tmp);
     }
     result.map_err(|e: std::io::Error| e.to_string())
+}
+/// Copies the file beside itself under a new name. Never writes over an existing file or through a link.
+fn backup(path: &Path) -> Result<(), String> {
+    let path = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let mode = fs::metadata(&path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    for n in 0..1000 {
+        let name = PathBuf::from(format!("{}.bak.fjodr{n}", path.display()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(name)
+        {
+            Ok(mut f) => return f.write_all(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("too many backups of bindings.lua".into())
 }
 fn execute(args: &[String], home: &Path) -> Result<(), String> {
     let print = args.iter().any(|s| s == "--print");
@@ -147,14 +171,24 @@ fn execute(args: &[String], home: &Path) -> Result<(), String> {
     if conflict(&key, mask)? {
         return Err(format!("{keys} is already bound"));
     }
+    write(home, &lua)
+}
+fn write(home: &Path, bind: &str) -> Result<(), String> {
     let dir = home.join(".config/hypr");
+    let own = dir.join("fjodr.lua");
+    match fs::read_to_string(&own) {
+        Ok(text) if text.lines().next() != Some(MARK) => {
+            return Err(format!("{} was not written by fjodr", own.display()));
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
     let bindings = dir.join("bindings.lua");
     let current = match fs::read_to_string(&bindings) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.to_string()),
     };
-    const LINE: &str = "pcall(dofile, os.getenv(\"HOME\") .. \"/.config/hypr/fjodr.lua\")";
     let updated = if current.lines().any(|l| l.trim() == LINE) {
         None
     } else {
@@ -168,8 +202,9 @@ fn execute(args: &[String], home: &Path) -> Result<(), String> {
             }
         ))
     };
-    atomic(&dir.join("fjodr.lua"), lua.as_bytes())?;
+    atomic(&own, format!("{MARK}\n{bind}").as_bytes())?;
     if let Some(updated) = updated {
+        backup(&bindings)?;
         atomic(&bindings, updated.as_bytes())?
     }
     Ok(())
@@ -201,5 +236,29 @@ mod tests {
         ] {
             assert!(keys(bad).is_err());
         }
+    }
+    #[test]
+    fn keeps_what_the_user_wrote() {
+        let home = env::temp_dir().join(format!("fjodr-shortcut-test-{}", std::process::id()));
+        let dir = home.join(".config/hypr");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(home.join("precious"), "precious").unwrap();
+        fs::write(dir.join("bindings.lua"), "-- mine").unwrap();
+        std::os::unix::fs::symlink(home.join("precious"), dir.join("bindings.lua.bak.fjodr0"))
+            .unwrap();
+        write(&home, "bind()\n").unwrap();
+        write(&home, "other()\n").unwrap();
+        let read = |p: &str| fs::read_to_string(home.join(p)).unwrap();
+        assert_eq!(read("precious"), "precious");
+        assert_eq!(read(".config/hypr/bindings.lua.bak.fjodr1"), "-- mine");
+        assert_eq!(
+            read(".config/hypr/bindings.lua"),
+            format!("-- mine\n{LINE}\n")
+        );
+        assert_eq!(read(".config/hypr/fjodr.lua"), format!("{MARK}\nother()\n"));
+        fs::write(dir.join("fjodr.lua"), "-- my own\n").unwrap();
+        assert!(write(&home, "bind()\n").is_err());
+        assert_eq!(read(".config/hypr/fjodr.lua"), "-- my own\n");
+        fs::remove_dir_all(home).unwrap();
     }
 }
