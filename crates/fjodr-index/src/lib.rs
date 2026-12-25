@@ -1,4 +1,7 @@
-//! File index and search. This is the agreed public API; the implementation is pending.
+//! File index and search.
+mod segment;
+mod text;
+mod walk;
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +27,10 @@ pub struct ScanStats {
 /// Walks one file system, without crossing into others, and writes a segment to `out`
 /// atomically (temporary file, then rename). Meant to run in its own short-lived process, so
 /// its memory goes back to the system.
-pub fn scan(_root: &Path, _out: &Path, _options: &ScanOptions) -> std::io::Result<ScanStats> {
-    todo!()
+pub fn scan(root: &Path, out: &Path, options: &ScanOptions) -> std::io::Result<ScanStats> {
+    let (rows, stats) = walk::walk(root, out, options)?;
+    segment::write(out, rows)?;
+    Ok(stats)
 }
 
 /// One hit, ready to show. Search never touches the indexed drive, which may be asleep.
