@@ -104,15 +104,19 @@ impl Monitor {
             let _ = wake.send(&[1]);
         });
     }
-    fn reconcile(&mut self, reset: bool) -> io::Result<()> {
+    /// True when a volume came or went.
+    fn reconcile(&mut self, reset: bool) -> io::Result<bool> {
         let c = self.cat.config.read().unwrap();
         let mounts = drives::list(&c)?;
         let mut vs = self.cat.volumes.lock().unwrap();
+        let before = vs.len();
         vs.retain(|v| !reset && mounts.contains(&v.mount));
+        let mut changed = vs.len() != before;
         for m in mounts {
             if vs.iter().any(|v| v.mount == m) {
                 continue;
             }
+            changed = true;
             self.next += 1;
             let policy = policy::scan_options(&self.cat.home, &m.root, &c);
             let name = format!(
@@ -139,13 +143,17 @@ impl Monitor {
             self.open(&v, OpenKind::Initial);
             vs.push(v);
         }
-        Ok(())
+        Ok(changed)
     }
     fn finish(&self, (id, kind, result): Opened) {
         let mut vs = self.cat.volumes.lock().unwrap();
         let Some(v) = vs.iter_mut().find(|v| v.generation == id) else {
             return;
         };
+        if matches!(kind, OpenKind::Partial) && !v.busy {
+            // The finished index arrived first.
+            return;
+        }
         v.opening = false;
         match result {
             Ok((mut index, time)) => {
@@ -159,8 +167,12 @@ impl Monitor {
                     let _ = fs::remove_file(marker);
                     v.dirty = false
                 }
-                for change in v.changes.drain(..) {
-                    index.apply(change)
+                for change in &v.changes {
+                    index.apply(change.clone())
+                }
+                // The scan may have passed before these changes: its final result needs them too.
+                if !matches!(kind, OpenKind::Partial) {
+                    v.changes.clear()
                 }
                 v.index = Some(Arc::new(RwLock::new(index)));
                 v.scanned = Some(time);
@@ -198,10 +210,18 @@ fn pollfd(fd: i32, events: i16) -> libc::pollfd {
         revents: 0,
     }
 }
+fn settled(v: &Volume) -> bool {
+    v.mount.external
+        && !v.busy
+        && !v.opening
+        && v.index.is_some()
+        && v.failures == 0
+        && v.due.is_none_or(|t| t > Instant::now())
+}
 fn schedule_external(vs: &mut [Volume], watch: &Watch) {
     let now = Instant::now();
     for v in vs.iter_mut() {
-        if !v.mount.external || v.busy || v.opening || v.index.is_none() || v.failures > 0 {
+        if !settled(v) {
             continue;
         }
         if watch.covers(&v.mount.root) {
@@ -283,14 +303,31 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
                 }
             }
         }
-        if watch.expand(&cat) {
-            timeout = 0
-        } else {
+        let ready: Vec<_> = {
+            let vs = cat.volumes.lock().unwrap();
+            vs.iter()
+                .filter(|v| settled(v))
+                .map(|v| v.mount.root.clone())
+                .collect()
+        };
+        for root in ready {
+            watch.follow(&cat, root)
+        }
+        let more = watch.expand(&cat);
+        if !more {
             schedule_external(&mut cat.volumes.lock().unwrap(), &watch);
         }
         {
             let vs = cat.volumes.lock().unwrap();
-            if let Some(due) = vs.iter().filter_map(|v| v.due).min() {
+            // A volume that waits for its disk starts when that scan ends, which wakes this loop.
+            let waits = |v: &&Volume| {
+                v.opening
+                    || v.busy
+                    || scans.len() >= MAX_SCANS
+                    || scans.iter().any(|s| s.disk == v.disk)
+            };
+            let due = vs.iter().filter(|v| !waits(v)).filter_map(|v| v.due).min();
+            if let Some(due) = due {
                 let left = due.saturating_duration_since(Instant::now());
                 timeout = if left.is_zero() {
                     0
@@ -299,7 +336,10 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
                 };
             }
             if !scans.is_empty() {
-                timeout = if timeout < 0 { 50 } else { timeout.min(50) };
+                timeout = if timeout < 0 { 200 } else { timeout.min(200) };
+            }
+            if more {
+                timeout = 0
             }
         }
         let mut fds = vec![
@@ -347,8 +387,10 @@ pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::
         }
         if fds[2].revents != 0 || events.rebuild {
             mounts = fs::File::open("/proc/self/mountinfo")?;
-            monitor.reconcile(reset)?;
-            watch = Watch::new(&cat)?;
+            // Other programs mount things all day. New watches are only worth it for our volumes.
+            if monitor.reconcile(reset)? || events.rebuild {
+                watch = Watch::new(&cat)?
+            }
         }
         let mut finished = vec![];
         for (i, fd) in fds.iter().enumerate().skip(3) {
