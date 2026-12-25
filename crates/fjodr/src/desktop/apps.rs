@@ -30,6 +30,8 @@ struct App {
 }
 pub struct Apps {
     apps: Vec<App>,
+    /// Name, file name and keywords of each application, ready to compare.
+    folded: Vec<[String; 3]>,
 }
 fn fold(s: &str) -> String {
     s.nfd()
@@ -292,7 +294,14 @@ impl Apps {
         for d in watch_dirs(home) {
             collect(&d, "", &mut seen, &mut apps, &locale, &desktop)
         }
-        Apps { apps }
+        Self::new(apps)
+    }
+    fn new(apps: Vec<App>) -> Self {
+        let folded = apps
+            .iter()
+            .map(|a| [fold(&a.name), fold(&a.base_name), fold(&a.keywords)])
+            .collect();
+        Self { apps, folded }
     }
     pub fn search(&self, query: &str, limit: usize) -> Vec<AppHit> {
         let q = fold(query);
@@ -301,17 +310,12 @@ impl Apps {
             return vec![];
         }
         let mut hits = Vec::new();
-        for app in &self.apps {
-            let name = fold(&app.name);
-            let base = fold(&app.base_name);
-            let keys = fold(&app.keywords);
-            if !words
-                .iter()
-                .all(|w| name.contains(w) || base.contains(w) || keys.contains(w))
-            {
+        for (app, folded) in self.apps.iter().zip(&self.folded) {
+            if !words.iter().all(|w| folded.iter().any(|f| f.contains(w))) {
                 continue;
             }
-            let grade = if name == q {
+            let name = &folded[0];
+            let grade = if *name == q {
                 4
             } else if name.starts_with(&q) {
                 3

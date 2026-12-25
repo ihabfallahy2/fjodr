@@ -234,6 +234,12 @@ fn schedule_external(vs: &mut [Volume], watch: &Watch) {
     }
 }
 pub fn run(cat: Arc<Catalog>, rx: UnixDatagram, wake: Arc<UnixDatagram>) -> io::Result<()> {
+    // Reading the folders of a large drive takes minutes: only this thread gives way to all others.
+    // Searches run in the threads of their clients. For Linux, 0 is the calling thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+    }
     let (send, done) = mpsc::channel();
     let mut monitor = Monitor {
         cat: cat.clone(),

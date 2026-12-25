@@ -87,7 +87,15 @@ pub struct Index {
     segment: segment::Segment,
     root: PathBuf,
     removed: HashSet<PathBuf>,
-    updated: HashMap<PathBuf, (bool, u64, i64)>,
+    updated: HashMap<PathBuf, Fresh>,
+}
+
+/// A changed entry, prepared once so that a search does not fold it again.
+struct Fresh {
+    /// Kind, size and date.
+    meta: (bool, u64, i64),
+    folded: String,
+    hidden: bool,
 }
 
 impl Index {
@@ -136,7 +144,14 @@ impl Index {
                 size,
                 modified,
             } if path.starts_with(&self.root) => {
-                self.updated.insert(path, (is_dir, size, modified));
+                let fresh = Fresh {
+                    meta: (is_dir, size, modified),
+                    folded: text::fold(&path.to_string_lossy()),
+                    hidden: path
+                        .components()
+                        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b".")),
+                };
+                self.updated.insert(path, fresh);
             }
             _ => {}
         }

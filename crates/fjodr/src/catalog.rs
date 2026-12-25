@@ -92,6 +92,33 @@ fn subtitle(home: &Path, p: &Path) -> String {
         |s| Path::new("~").join(s).to_string_lossy().into_owned(),
     )
 }
+fn file_item(home: &Path, hit: &fjodr_index::Hit, drive: Option<String>) -> Item {
+    let title = hit
+        .path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    Item {
+        id: String::new(),
+        kind: if hit.is_dir { Kind::Folder } else { Kind::File },
+        subtitle: subtitle(home, &hit.path),
+        icon: None,
+        matches: ranges(&title, hit.matches.clone()),
+        title,
+        actions: vec![
+            Action::Open,
+            Action::Reveal,
+            Action::CopyPath,
+            Action::CopyFile,
+            Action::Terminal,
+        ],
+        // The first pass of a scan knows names only.
+        size: (!hit.is_dir && hit.size != 0).then_some(hit.size),
+        modified: (hit.modified != 0).then_some(hit.modified),
+        drive,
+    }
+}
 impl Catalog {
     pub fn history(home: &Path, c: &Config) -> History {
         History::open(
@@ -146,32 +173,10 @@ impl Catalog {
                         if !policy::allowed(&v.policy, &hit.path, hit.is_dir) {
                             continue;
                         }
-                        let title = hit
-                            .path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
+                        let label = v.mount.external.then(|| v.mount.label.clone());
                         candidates.push((
                             hit.score,
-                            Item {
-                                id: String::new(),
-                                kind: if hit.is_dir { Kind::Folder } else { Kind::File },
-                                subtitle: subtitle(&self.home, &hit.path),
-                                icon: None,
-                                matches: vec![],
-                                title,
-                                actions: vec![
-                                    Action::Open,
-                                    Action::Reveal,
-                                    Action::CopyPath,
-                                    Action::CopyFile,
-                                    Action::Terminal,
-                                ],
-                                size: (!hit.is_dir && hit.size != 0).then_some(hit.size),
-                                modified: (hit.modified != 0).then_some(hit.modified),
-                                drive: v.mount.external.then(|| v.mount.label.clone()),
-                            },
+                            file_item(&self.home, &hit, label),
                             Target {
                                 key: Key::Path(hit.path),
                                 dir: hit.is_dir,
@@ -213,67 +218,81 @@ impl Catalog {
             }
             drop(volumes);
         } else {
+            enum Found {
+                File(usize, fjodr_index::Hit),
+                App(crate::desktop::apps::AppHit),
+            }
             let count = limit + 16;
-            for (index, opt, label, generation) in &sources {
-                for hit in index.read().unwrap().search(q, count) {
-                    if !policy::allowed(opt, &hit.path, hit.is_dir) {
-                        continue;
+            // One word takes microseconds. Several can take milliseconds on a large drive.
+            let search = |i: usize| sources[i].0.read().unwrap().search(q, count);
+            let hits: Vec<_> = if q.split_whitespace().nth(1).is_some() {
+                std::thread::scope(|scope| {
+                    let jobs: Vec<_> = (0..sources.len())
+                        .map(|i| scope.spawn(move || search(i)))
+                        .collect();
+                    jobs.into_iter()
+                        .map(|job| job.join().unwrap_or_default())
+                        .collect()
+                })
+            } else {
+                (0..sources.len()).map(search).collect()
+            };
+            let mut found = vec![];
+            {
+                let history = self.history.lock().unwrap();
+                for (i, hits) in hits.into_iter().enumerate() {
+                    for hit in hits {
+                        let boost = history.boost(&Key::Path(hit.path.clone()));
+                        found.push((hit.score.saturating_add(boost), Found::File(i, hit)))
                     }
-                    let title = hit
-                        .path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    candidates.push((
-                        hit.score,
-                        Item {
-                            id: String::new(),
-                            kind: if hit.is_dir { Kind::Folder } else { Kind::File },
-                            subtitle: subtitle(&self.home, &hit.path),
-                            icon: None,
-                            matches: ranges(&title, hit.matches),
-                            title,
-                            actions: vec![
-                                Action::Open,
-                                Action::Reveal,
-                                Action::CopyPath,
-                                Action::CopyFile,
-                                Action::Terminal,
-                            ],
-                            size: (!hit.is_dir && hit.size != 0).then_some(hit.size),
-                            modified: (hit.modified != 0).then_some(hit.modified),
-                            drive: label.clone(),
-                        },
-                        Target {
-                            key: Key::Path(hit.path),
-                            dir: hit.is_dir,
-                            generation: Some(*generation),
-                        },
-                    ));
+                }
+                for hit in self.apps.read().unwrap().search(q, count) {
+                    let boost = history.boost(&Key::App(hit.id.clone()));
+                    found.push((hit.score.saturating_add(boost), Found::App(hit)))
                 }
             }
-            for hit in self.apps.read().unwrap().search(q, count) {
-                candidates.push((
-                    hit.score,
-                    Item {
-                        id: String::new(),
-                        kind: Kind::App,
-                        subtitle: hit.comment,
-                        icon: hit.icon,
-                        matches: ranges(&hit.name, hit.matches),
-                        title: hit.name,
-                        actions: vec![Action::Open],
-                        size: None,
-                        modified: None,
-                        drive: None,
-                    },
-                    Target {
-                        key: Key::App(hit.id),
-                        dir: false,
-                        generation: None,
-                    },
-                ));
+            found.sort_by_key(|f| std::cmp::Reverse(f.0));
+            for (score, found) in found {
+                if candidates.len() == limit {
+                    break;
+                }
+                candidates.push(match found {
+                    Found::File(i, hit) => {
+                        let (_, opt, label, generation) = &sources[i];
+                        if !policy::allowed(opt, &hit.path, hit.is_dir) {
+                            continue;
+                        }
+                        (
+                            score,
+                            file_item(&self.home, &hit, label.clone()),
+                            Target {
+                                key: Key::Path(hit.path),
+                                dir: hit.is_dir,
+                                generation: Some(*generation),
+                            },
+                        )
+                    }
+                    Found::App(hit) => (
+                        score,
+                        Item {
+                            id: String::new(),
+                            kind: Kind::App,
+                            subtitle: hit.comment,
+                            icon: hit.icon,
+                            matches: ranges(&hit.name, hit.matches),
+                            title: hit.name,
+                            actions: vec![Action::Open],
+                            size: None,
+                            modified: None,
+                            drive: None,
+                        },
+                        Target {
+                            key: Key::App(hit.id),
+                            dir: false,
+                            generation: None,
+                        },
+                    ),
+                });
             }
         }
         // A mount or exclusion can change while a search is in progress.
@@ -284,13 +303,6 @@ impl Catalog {
                 .is_none_or(|id| volumes.iter().any(|v| v.generation == id))
         });
         drop(volumes);
-        if !recent {
-            let history = self.history.lock().unwrap();
-            for (score, _, t) in &mut candidates {
-                *score = score.saturating_add(history.boost(&t.key))
-            }
-            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        }
         let items = candidates
             .into_iter()
             .take(limit)

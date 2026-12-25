@@ -427,7 +427,7 @@ fn idle_service_uses_no_cpu() {
     sleep(Duration::from_secs(2));
     let after = sample();
     assert!(
-        after.saturating_sub(before) <= 2,
+        after.saturating_sub(before) <= 1,
         "idle ticks {}",
         after - before
     );

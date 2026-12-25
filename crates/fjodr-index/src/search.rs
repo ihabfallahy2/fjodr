@@ -1,11 +1,12 @@
 use super::{
-    Hit, Index,
+    Fresh, Hit, Index,
     segment::{List, ROOT, Segment, score},
     text::{fold, key, start},
 };
 use std::{
     collections::HashMap,
     ffi::OsStr,
+    hash::{BuildHasherDefault, Hasher},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -68,7 +69,7 @@ struct Query<'a> {
     root: String,
     limit: usize,
     hits: Vec<Hit>,
-    folders: HashMap<(u32, usize), bool>,
+    folders: HashMap<(u32, usize), bool, BuildHasherDefault<IdHash>>,
     prefix_done: bool,
 }
 impl Query<'_> {
@@ -83,23 +84,34 @@ impl Query<'_> {
         path.extend(names.into_iter().rev());
         path
     }
-    fn folder(&mut self, mut id: u32, k: usize) -> bool {
+    /// True when the folder or one above it contains the word.
+    fn folder(&mut self, first: u32, k: usize) -> bool {
         let s = &self.index.segment;
         let w = self.words[k];
-        let first = id;
-        while id != ROOT {
+        let mut id = first;
+        let found = loop {
+            if id == ROOT {
+                break self.root.contains(w);
+            }
             if let Some(&v) = self.folders.get(&(id, k)) {
-                return v;
+                break v;
             }
             if s.name(id).contains(w) {
-                self.folders.insert((first, k), true);
-                return true;
+                break true;
             }
             id = s.parent(id);
+        };
+        // Everything on the way has the same answer.
+        let end = id;
+        id = first;
+        while id != end {
+            self.folders.insert((id, k), found);
+            id = s.parent(id);
         }
-        let v = self.root.contains(w);
-        self.folders.insert((first, k), v);
-        v
+        if end != ROOT {
+            self.folders.insert((end, k), found);
+        }
+        found
     }
     fn full(&self, value: i32) -> bool {
         self.hits.len() == self.limit && self.hits.last().unwrap().score >= value
@@ -252,47 +264,60 @@ impl Query<'_> {
         }
     }
     fn overlay(&mut self, typo: bool) {
-        for (p, &meta) in &self.index.updated {
-            let name = fold(&p.file_name().unwrap_or_default().to_string_lossy());
+        for (p, fresh) in &self.index.updated {
+            let (parent, name) = fresh.folded.rsplit_once('/').unwrap_or(("", &fresh.folded));
             let mut best = 0;
             if typo {
-                if !similar(&name, self.words[0]) {
+                if !similar(name, self.words[0]) {
                     continue;
                 }
             } else {
                 let mut valid = true;
                 for &w in &self.words {
-                    if w.contains('/') {
-                        valid &= fold(&p.to_string_lossy()).contains(w);
-                        best = best.max(1);
+                    let g = if w.contains('/') {
+                        fresh.folded.contains(w) as i32
                     } else {
-                        let g = grade(&name, w);
-                        if g == 0
-                            && !p
-                                .ancestors()
-                                .skip(1)
-                                .filter_map(Path::file_name)
-                                .any(|n| fold(&n.to_string_lossy()).contains(w))
-                        {
-                            valid = false;
-                            break;
-                        }
-                        best = best.max(g);
+                        grade(name, w)
+                    };
+                    if g == 0 && (self.words.len() == 1 || w.contains('/') || !parent.contains(w)) {
+                        valid = false;
+                        break;
                     }
+                    best = best.max(g);
                 }
                 if !valid || best == 0 {
                     continue;
                 }
             }
-            let hidden = p
-                .components()
-                .any(|c| c.as_os_str().as_bytes().starts_with(b"."));
+            let quality = if fresh.hidden { 3000 } else { 5000 };
             self.insert(
                 p.clone(),
-                meta,
-                best * TIER + score(if hidden { 3000 } else { 5000 }, meta.2, name.len()),
+                fresh.meta,
+                best * TIER + score(quality, fresh.meta.2, name.len()),
             );
         }
+    }
+}
+/// The keys are entry numbers: SipHash would cost more than the lookup it protects.
+#[derive(Default)]
+struct IdHash(u64);
+impl Hasher for IdHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b))
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n))
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64)
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95)
     }
 }
 fn lists<'a>(s: &'a Segment, w: &str, tier: i32) -> Option<Vec<List<'a>>> {
@@ -344,7 +369,11 @@ pub fn lookup(index: &Index, path: &Path) -> Option<Hit> {
     if !path.starts_with(&index.root) {
         return None;
     }
-    if let Some(&(is_dir, size, modified)) = index.updated.get(path) {
+    if let Some(&Fresh {
+        meta: (is_dir, size, modified),
+        ..
+    }) = index.updated.get(path)
+    {
         return Some(Hit {
             path: path.into(),
             is_dir,
@@ -411,7 +440,7 @@ pub fn run(index: &Index, query: &str, limit: usize) -> Vec<Hit> {
         root: fold(&index.root.to_string_lossy()),
         limit,
         hits: vec![],
-        folders: HashMap::new(),
+        folders: HashMap::default(),
         prefix_done: false,
     };
     q.overlay(false);
