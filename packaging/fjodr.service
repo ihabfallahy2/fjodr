@@ -1,0 +1,21 @@
+[Unit]
+Description=fjodr search and AI service
+Wants=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/fjodr service
+Restart=on-failure
+RestartSec=2
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target
