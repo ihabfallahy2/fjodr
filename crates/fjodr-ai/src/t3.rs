@@ -12,15 +12,6 @@ use std::{
 const HOSTED_THREAD: &str = "https://app.t3.codes/threads/";
 
 #[derive(Deserialize)]
-pub struct Session {
-    pub title: String,
-    pub status: Option<String>,
-    #[serde(default, rename = "waitingForInput")]
-    pub waiting_for_input: bool,
-    pub link: Option<String>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Started {
     thread_id: String,
@@ -41,21 +32,14 @@ impl CliError {
     }
 }
 
-fn run(t3: &Path, args: &[&str], folder: &Path, input: Option<&str>) -> Result<Vec<u8>, CliError> {
+fn submit(t3: &Path, folder: &Path, text: &str) -> Result<Vec<u8>, CliError> {
     let mut child = Command::new("/usr/bin/timeout")
-        .args([
-            "--kill-after=2s",
-            if input.is_some() { "20s" } else { "4s" },
-        ])
+        .args(["--kill-after=2s", "20s"])
         .arg(t3)
-        .args(args)
+        .args(["thread", "start", "--json"])
         .arg(folder)
-        .args(if input.is_some() { &["-"][..] } else { &[] })
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .arg("-")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -63,13 +47,11 @@ fn run(t3: &Path, args: &[&str], folder: &Path, input: Option<&str>) -> Result<V
     // Drain both outputs while providing stdin, including when the CLI exits early.
     let mut stdin = child.stdin.take();
     let out = thread::scope(|scope| {
-        if let Some(input) = input {
-            scope.spawn(move || {
-                if let Some(stdin) = stdin.as_mut() {
-                    let _ = stdin.write_all(input.as_bytes());
-                }
-            });
-        }
+        scope.spawn(move || {
+            if let Some(stdin) = stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+        });
         child.wait_with_output()
     })
     .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -93,28 +75,35 @@ fn run(t3: &Path, args: &[&str], folder: &Path, input: Option<&str>) -> Result<V
     }))
 }
 
-pub fn sessions(t3: &Path, folder: &Path) -> Result<Option<Vec<Session>>, String> {
-    match run(t3, &["thread", "list", "--json", "--project"], folder, None) {
-        Ok(out) => serde_json::from_slice(&out)
-            .map(Some)
-            .map_err(|e| e.to_string()),
-        Err(CliError::Offline) => Ok(None),
-        Err(e) => Err(e.message()),
-    }
+fn valid_id(id: &str, allow_colon: bool) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_')
+                || (allow_colon && byte == b':')
+        })
+}
+
+pub fn thread_link(environment: &str, thread: &str) -> Option<String> {
+    (valid_id(environment, false) && valid_id(thread, true)).then(|| {
+        format!(
+            "{HOSTED_THREAD}{environment}/{}",
+            thread.replace(':', "%3A")
+        )
+    })
 }
 
 /// Convert the local server's share link to the desktop protocol. No network request is made.
 pub fn desktop_link(link: &str) -> Option<String> {
-    let path = link.strip_prefix(HOSTED_THREAD)?;
-    let (environment, thread) = path.split_once('/')?;
-    let valid_id = |id: &str| {
-        !id.is_empty()
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    };
-    (valid_id(environment) && valid_id(thread)).then(|| format!("t3code://threads/{path}"))
+    let (environment, thread) = link.strip_prefix(HOSTED_THREAD)?.split_once('/')?;
+    let thread = thread.replace("%3A", ":").replace("%3a", ":");
+    (valid_id(environment, false) && valid_id(&thread, true)).then(|| {
+        format!(
+            "t3code://threads/{environment}/{}",
+            thread.replace(':', "%3A")
+        )
+    })
 }
 
 fn open_uri(uri: &str) -> Result<(), String> {
@@ -160,7 +149,7 @@ fn start_with(
     text: &str,
     launch: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let submit = || run(t3, &["thread", "start", "--json"], folder, Some(text));
+    let submit = || submit(t3, folder, text);
     let out = match submit() {
         Err(CliError::Offline) => {
             launch("t3code://")?;
@@ -184,7 +173,9 @@ fn start_with(
         .link
         .as_deref()
         .and_then(desktop_link)
-        .filter(|uri| uri.rsplit('/').next() == Some(started.thread_id.as_str()))
+        .filter(|uri| {
+            uri.rsplit('/').next() == Some(started.thread_id.replace(':', "%3A").as_str())
+        })
         .ok_or_else(|| {
             format!(
                 "Thread {} was created without a valid desktop link",
@@ -205,11 +196,17 @@ mod tests {
             desktop_link("https://app.t3.codes/threads/local-id/thread_2").as_deref(),
             Some("t3code://threads/local-id/thread_2")
         );
+        assert_eq!(
+            desktop_link(&thread_link("local-id", "mcp:launch:123").unwrap()).as_deref(),
+            Some("t3code://threads/local-id/mcp%3Alaunch%3A123")
+        );
         for link in [
             "https://app.t3.codes.evil/threads/env/thread",
             "https://app.t3.codes/threads/env/thread?query=1",
             "https://app.t3.codes/threads/env/thread/other",
             "https://app.t3.codes/threads/../thread",
+            "https://app.t3.codes/threads/env/a%2Fb",
+            "https://app.t3.codes/threads/env/a%253Ab",
         ] {
             assert!(desktop_link(link).is_none());
         }
@@ -238,7 +235,7 @@ if [ ! -f "$4/online" ]; then
 fi
 [ ! -e "$4/task" ]
 cat >"$4/task"
-echo '{"threadId":"new-thread","link":"https://app.t3.codes/threads/test-env/new-thread"}'
+echo '{"threadId":"mcp:launch:new-thread","link":"https://app.t3.codes/threads/test-env/mcp%3Alaunch%3Anew-thread"}'
 "#,
         )
         .unwrap();
@@ -256,7 +253,10 @@ echo '{"threadId":"new-thread","link":"https://app.t3.codes/threads/test-env/new
         assert_eq!(fs::read_to_string(dir.join("task")).unwrap(), prompt);
         assert_eq!(
             launches.into_inner(),
-            ["t3code://", "t3code://threads/test-env/new-thread"]
+            [
+                "t3code://",
+                "t3code://threads/test-env/mcp%3Alaunch%3Anew-thread"
+            ]
         );
     }
 }

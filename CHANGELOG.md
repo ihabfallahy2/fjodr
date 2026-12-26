@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- `t3` shows up to five active or waiting sessions across all projects in the
+  local T3 Code environment. Each row gives the project name.
+- Open T3 Code threads whose identifiers include colons.
+
 ## 0.3.0
 
 - Type `t3` for up to five T3 Code sessions in the configured project, with sessions

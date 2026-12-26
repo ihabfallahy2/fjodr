@@ -34,14 +34,16 @@ Run `fjodr shortcut` to set or change the shortcut. The default is `ALT + SPACE`
 
 ## T3 Code from the bar
 
-With the T3 Code desktop app and its `t3` CLI installed, type `t3` in the search
-field to see up to five active sessions in the configured project. Sessions
-waiting for your input come first. Select a row and press Enter to open it.
+With the T3 Code desktop app, its `t3` CLI and `curl` installed, type `t3`
+in the search field to see up to five sessions across all projects in the
+local T3 Code environment. Sessions waiting for your input come first.
+Each row shows the project and status. Select a row and press Enter to open it.
 
 Type `t3 <task>` and press Enter to start a new thread with that task and open
 it in T3 Code. Fjodr launches the desktop app when its local server is offline.
-Set `project_folder` to a directory in a project registered with T3 Code.
-Questions without a command still use the bar's normal AI flow.
+`project_folder` is only needed for sending tasks. Set it to a directory in a
+project registered with T3 Code. Questions without a command still use the
+bar's normal AI flow.
 
 See [IDE integrations](docs/IDE_INTEGRATIONS.md) to add another command.
 

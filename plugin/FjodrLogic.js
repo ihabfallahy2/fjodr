@@ -330,7 +330,12 @@ function parseServerEvent(line) {
       for (var k = 0; k < obj.sessions.length && k < 5; k++) {
         var row = obj.sessions[k]
         if (isPlainObject(row) && (row.state === "needs_input" || row.state === "active")) {
-          sessions.push({ item: k, title: sanitizePlainText(row.title, MAX_TITLE_LEN), state: row.state })
+          sessions.push({
+            item: k,
+            title: sanitizePlainText(row.title, MAX_TITLE_LEN),
+            project: sanitizePlainText(row.project, 80),
+            state: row.state
+          })
         }
       }
     }

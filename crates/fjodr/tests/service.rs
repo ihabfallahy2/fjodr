@@ -337,10 +337,7 @@ fn agent_has_no_socket_operations_even_with_bar_override() {
 #[test]
 fn ide_sessions_are_bound_to_the_trusted_bars_latest_query() {
     let mut t = Temp::new("ide");
-    t.config(&format!(
-        "project_folder='{}'",
-        t.home.join("tree").display()
-    ));
+    t.config("");
     let bin = t.home.join(".local/bin");
     fs::create_dir_all(&bin).unwrap();
     let cli = bin.join("t3");
@@ -348,12 +345,35 @@ fn ide_sessions_are_bound_to_the_trusted_bars_latest_query() {
         &cli,
         r#"#!/bin/sh
 set -eu
-[ "$1 $2 $3 $4" = "thread list --json --project" ]
-echo '[{"title":"Test thread","status":"waiting","waitingForInput":true,"link":"https://app.t3.codes/threads/demo/thread-1"}]'
+[ "$1 $2" = "auth session" ]
+case "$3" in
+    issue)
+        [ "$4 $5 $6 $7" = "--scope orchestration:read --ttl 1m" ]
+        echo '{"sessionId":"fixture-session","token":"fixture-token"}'
+        ;;
+    revoke)
+        [ "$4" = "fixture-session" ]
+        touch "$HOME/revoked"
+        ;;
+    *) exit 1 ;;
+esac
 "#,
     )
     .unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let data = t.home.join(".t3/userdata");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("server-runtime.json"),
+        json!({
+            "pid": std::process::id(),
+            "origin": format!("http://{}", listener.local_addr().unwrap())
+        })
+        .to_string(),
+    )
+    .unwrap();
 
     let query = json!({"op":"ide.query", "id":7, "command":"t3"});
     {
@@ -379,10 +399,119 @@ echo '[{"title":"Test thread","status":"waiting","waitingForInput":true,"link":"
         hello["integrations"],
         json!([{"command":"t3","name":"T3 Code"}])
     );
+    let mock = std::thread::spawn(move || {
+        let answer = |route: &str, body: &str, authorized: bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut connection = loop {
+                match listener.accept() {
+                    Ok((connection, _)) => break connection,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("No snapshot request: {e}"),
+                }
+            };
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let lines: Vec<_> = BufReader::new(&mut connection)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert!(lines[0].starts_with(route));
+            assert_eq!(
+                lines
+                    .iter()
+                    .any(|line| line == "Authorization: Bearer fixture-token"),
+                authorized
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line == "x-t3-orchestration-protocol: 2")
+            );
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        };
+        answer(
+            "GET /.well-known/t3/environment ",
+            r#"{"environmentId":"demo","orchestrationProtocolVersion":2}"#,
+            false,
+        );
+        let thread = |id, project, title, status, updated: String, pending, relationship| {
+            json!({
+                "id": id, "projectId": project, "title": title, "status": status, "updatedAt": updated,
+                "pendingRuntimeRequest": if pending { json!({"blocking": true}) } else { Value::Null },
+                "lineage": {"relationshipToParent": relationship},
+            })
+        };
+        let mut threads = vec![
+            thread(
+                "mcp:launch:older",
+                "two",
+                "Waiting",
+                "completed",
+                "2026-01-01T10:00:00.000Z".into(),
+                true,
+                None,
+            ),
+            thread(
+                "hidden",
+                "one",
+                "Subagent",
+                "running",
+                "2026-01-01T23:59:00.000Z".into(),
+                false,
+                Some("subagent"),
+            ),
+            thread(
+                "done",
+                "two",
+                "Finished",
+                "completed",
+                "2026-01-01T23:59:00.000Z".into(),
+                false,
+                None,
+            ),
+        ];
+        for id in ["01", "06", "03", "04", "02", "05"] {
+            threads.push(thread(
+                id,
+                "one",
+                id,
+                "running",
+                format!("2026-01-01T11:{id}:00.000Z"),
+                false,
+                None,
+            ));
+        }
+        let body = json!({
+            "projects":[{"id":"one","title":"First"}, {"id":"two","title":"Second"}],
+            "threads":threads
+        })
+        .to_string();
+        answer("GET /api/orchestration/shell?", &body, true);
+    });
     let rows = bar.ask(query);
+    mock.join().unwrap();
+    assert!(t.home.join("revoked").is_file());
     assert_eq!(
         rows["sessions"],
-        json!([{"title":"Test thread","state":"needs_input"}])
+        json!([
+            {"title":"Waiting","project":"Second","state":"needs_input"},
+            {"title":"06","project":"First","state":"active"},
+            {"title":"05","project":"First","state":"active"},
+            {"title":"04","project":"First","state":"active"},
+            {"title":"03","project":"First","state":"active"}
+        ])
     );
     bar.query("normal search");
     assert_eq!(
