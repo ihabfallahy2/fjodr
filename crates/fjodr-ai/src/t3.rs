@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use std::{
+    ffi::OsStr,
     io::Write,
     path::Path,
     process::{Command, Stdio},
@@ -18,8 +19,34 @@ struct Started {
     link: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Shown {
+    thread: ShownThread,
+}
+
+#[derive(Deserialize)]
+struct ShownThread {
+    link: Option<String>,
+}
+
+/// A thread of `t3 thread list`, newest first.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Listed {
+    created_by: Option<String>,
+    provider_instance_id: Option<String>,
+    model: Option<String>,
+}
+
+struct Model {
+    provider: String,
+    name: String,
+}
+
 enum CliError {
     Offline,
+    /// The project has no default model. Rejected before a thread is made.
+    NoModel,
     Failed(String),
 }
 
@@ -27,16 +54,67 @@ impl CliError {
     fn message(self) -> String {
         match self {
             Self::Offline => "T3 Code is closed".into(),
+            Self::NoModel => {
+                "This project has no default model. Set one in T3 Code, or start its first thread there"
+                    .into()
+            }
             Self::Failed(message) => message,
         }
     }
 }
 
-fn submit(t3: &Path, folder: &Path, text: &str) -> Result<Vec<u8>, CliError> {
-    let mut child = Command::new("/usr/bin/timeout")
+/// Run a read-only CLI command and give its JSON.
+fn query<T: serde::de::DeserializeOwned>(t3: &Path, args: &[&OsStr]) -> Option<T> {
+    let out = Command::new("/usr/bin/timeout")
+        .args(["--kill-after=2s", "10s"])
+        .arg(t3)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn shown_link(t3: &Path, thread: &str) -> Option<String> {
+    if !valid_id(thread, true) {
+        return None;
+    }
+    let args = ["thread", "show", "--json", thread].map(OsStr::new);
+    query::<Shown>(t3, &args)?.thread.link
+}
+
+/// The model of the project's latest thread, preferring threads the user started.
+fn last_model(t3: &Path, folder: &Path) -> Option<Model> {
+    let args = ["thread", "list", "--json", "--project"].map(OsStr::new);
+    let threads: Vec<Listed> = query(t3, &[&args[..], &[folder.as_os_str()]].concat())?;
+    let (user, other): (Vec<_>, Vec<_>) = threads
+        .into_iter()
+        .partition(|thread| thread.created_by.as_deref() == Some("user"));
+    user.into_iter().chain(other).find_map(|thread| {
+        Some(Model {
+            provider: thread.provider_instance_id?,
+            name: thread.model?,
+        })
+    })
+}
+
+fn submit(
+    t3: &Path,
+    folder: &Path,
+    text: &str,
+    model: Option<&Model>,
+) -> Result<Vec<u8>, CliError> {
+    let mut command = Command::new("/usr/bin/timeout");
+    command
         .args(["--kill-after=2s", "20s"])
         .arg(t3)
-        .args(["thread", "start", "--json"])
+        .args(["thread", "start", "--json"]);
+    if let Some(model) = model {
+        command.args(["--provider", &model.provider, "--model", &model.name]);
+    }
+    let mut child = command
         .arg(folder)
         .arg("-")
         .stdin(Stdio::piped())
@@ -67,6 +145,9 @@ fn submit(t3: &Path, folder: &Path, text: &str) -> Result<Vec<u8>, CliError> {
     };
     if message.contains("No running T3 Code server uses") {
         return Err(CliError::Offline);
+    }
+    if message.contains("the project has no default model") {
+        return Err(CliError::NoModel);
     }
     Err(CliError::Failed(if message.is_empty() {
         format!("T3 Code CLI exited with {}", out.status)
@@ -149,7 +230,7 @@ fn start_with(
     text: &str,
     launch: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let submit = || submit(t3, folder, text);
+    let submit = || submit(t3, folder, text, None);
     let out = match submit() {
         Err(CliError::Offline) => {
             launch("t3code://")?;
@@ -164,13 +245,21 @@ fn start_with(
             }
         }
         result => result,
+    };
+    let out = match out {
+        Err(CliError::NoModel) => match last_model(t3, folder) {
+            Some(model) => self::submit(t3, folder, text, Some(&model)),
+            None => Err(CliError::NoModel),
+        },
+        result => result,
     }
     .map_err(CliError::message)?;
     let started: Started = serde_json::from_slice(&out).map_err(|_| {
         "T3 Code accepted the task but returned an unreadable thread reference".to_string()
     })?;
-    let uri = started
-        .link
+    // Some versions of the CLI leave the link out of `thread start`.
+    let link = started.link.or_else(|| shown_link(t3, &started.thread_id));
+    let uri = link
         .as_deref()
         .and_then(desktop_link)
         .filter(|uri| {
@@ -258,5 +347,63 @@ echo '{"threadId":"mcp:launch:new-thread","link":"https://app.t3.codes/threads/t
                 "t3code://threads/test-env/mcp%3Alaunch%3Anew-thread"
             ]
         );
+    }
+
+    #[test]
+    fn a_project_without_a_default_model_uses_the_one_of_its_last_user_thread() {
+        let dir = std::env::temp_dir().join(format!("fjodr-t3-model-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let cli = dir.join("t3");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+if [ "$1 $2 $3 $4" = "thread list --json --project" ]; then
+    cat "$5/threads"
+    exit
+fi
+if [ "$1 $2 $3 $4" = "thread show --json new" ]; then
+    echo '{"thread":{"link":"https://app.t3.codes/threads/test-env/new"}}'
+    exit
+fi
+if [ "$#" -eq 5 ]; then
+    echo "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models." >&2
+    exit 1
+fi
+[ "$1 $2 $3 $4 $5 $6 $7 $9" = "thread start --json --provider claude --model opus -" ]
+cat >"$8/task"
+echo '{"threadId":"new"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let launches = RefCell::new(Vec::new());
+        let start = || {
+            start_with(&cli, &dir, "task ñ", |uri| {
+                launches.borrow_mut().push(uri.to_string());
+                Ok(())
+            })
+        };
+
+        fs::write(dir.join("threads"), "[]").unwrap();
+        assert!(start().unwrap_err().contains("no default model"));
+        assert!(!dir.join("task").exists());
+
+        fs::write(
+            dir.join("threads"),
+            r#"[{"createdBy":"agent","providerInstanceId":"codex","model":"luna"},
+                {"createdBy":"user","providerInstanceId":"claude","model":"opus"}]"#,
+        )
+        .unwrap();
+        start().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("task")).unwrap(), "task ñ");
+        assert_eq!(launches.into_inner(), ["t3code://threads/test-env/new"]);
     }
 }

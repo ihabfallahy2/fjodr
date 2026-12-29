@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+- `t3 <task>` works in projects without a default model. It uses the model of the last thread
+  you started in that project.
+- Open the new thread also when the `t3` CLI does not return its link.
+
 ## 0.3.1
 
 - `t3` shows up to five active or waiting sessions across all projects in the
