@@ -42,7 +42,8 @@ Each row shows the project and status. Select a row and press Enter to open it.
 Type `t3 <task>` and press Enter to start a new thread with that task and open
 it in T3 Code. Fjodr launches the desktop app when its local server is offline.
 `project_folder` is only needed for sending tasks. Set it to a directory in a
-project registered with T3 Code. Questions without a command still use the
+project registered with T3 Code. If that project has no default model, the task
+uses the model of the last thread you started there. Questions without a command still use the
 bar's normal AI flow.
 
 See [IDE integrations](docs/IDE_INTEGRATIONS.md) to add another command.
